@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Hotspot Hangout Host</title>
+  <link rel="stylesheet" href="/style.css" />
+  <link rel="icon" href="data:," />
+</head>
+<body>
+  <div class="host">
+    <main>
+      <section class="panel">
+        <div class="row" style="justify-content: space-between">
+          <h1 id="title">Hotspot Hangout</h1>
+          <span id="liveBadge" class="pill muted">offline</span>
+        </div>
+        <video id="preview" class="preview" muted playsinline autoplay></video>
+        <div class="row" style="margin-top: 10px">
+          <button id="shareBtn" class="primary">Share screen</button>
+          <button id="stopBtn" class="danger" disabled>Stop</button>
+          <label class="muted">Bitrate
+            <select id="bitrate">
+              <option value="800000">0.8 Mbps (crowded Wi-Fi)</option>
+              <option value="1500000" selected>1.5 Mbps</option>
+              <option value="3000000">3 Mbps (sharp text)</option>
+            </select>
+          </label>
+          <span id="sendInfo" class="muted mono"></span>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>Network Inspector: connected viewers</h2>
+        <div style="overflow-x: auto">
+          <table>
+            <thead>
+              <tr>
+                <th>Name</th><th>Source IP:port</th><th>Mode</th><th>RTT (avg)</th><th>Jitter</th>
+                <th>Throughput</th><th>TCP backlog</th><th>Dropped</th><th>Path</th><th></th>
+              </tr>
+            </thead>
+            <tbody id="viewers"><tr><td colspan="10" class="muted">No viewers yet.</td></tr></tbody>
+          </table>
+        </div>
+        <p class="muted" style="font-size: 12px; margin-bottom: 0">
+          RTT = application-level ping over the WebSocket (TCP). TCP backlog = bytes queued for that viewer that the
+          network has not accepted yet. "NAT" means several viewers share one source IP, i.e. they reach you through
+          another device that translates addresses (like a phone re-sharing your hotspot).
+        </p>
+      </section>
+    </main>
+
+    <aside>
+      <section class="panel">
+        <h2>Join</h2>
+        <div id="qr" class="qr"></div>
+        <div id="viewerUrl" class="big-url mono"></div>
+        <div id="pinLine" class="muted" style="text-align: center"></div>
+      </section>
+
+      <section class="panel">
+        <h2>Interface and subnet</h2>
+        <select id="ifaceSel" style="width: 100%; margin-bottom: 10px"></select>
+        <dl class="kv" id="subnet"></dl>
+      </section>
+
+      <section class="panel">
+        <h2>UDP services</h2>
+        <dl class="kv" id="udp"></dl>
+      </section>
+
+      <section class="panel">
+        <h2>Settings</h2>
+        <div class="row">
+          <input id="titleIn" placeholder="Session title" style="flex: 1" />
+        </div>
+        <div class="row" style="margin-top: 8px">
+          <input id="pinIn" placeholder="PIN (4-8 digits, empty = none)" style="flex: 1" />
+          <button id="saveBtn">Save</button>
+        </div>
+      </section>
+    </aside>
+  </div>
+  <script type="module" src="/host.js"></script>
+</body>
+</html>

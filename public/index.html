@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Hotspot Hangout Viewer</title>
+  <link rel="stylesheet" href="/style.css" />
+  <link rel="icon" href="data:," />
+</head>
+<body>
+  <section id="join" class="viewer-join panel">
+    <h1 id="title">Hotspot Hangout</h1>
+    <p id="status" class="muted">Checking server...</p>
+    <label>Your name<input id="nameIn" maxlength="24" placeholder="e.g. Amina" /></label>
+    <label id="pinWrap" style="display: none">PIN<input id="pinIn" inputmode="numeric" maxlength="8" /></label>
+    <button id="joinBtn" class="primary" style="width: 100%">Join stream</button>
+    <p class="muted" style="font-size: 12px">Mode: <span id="modeLabel"></span></p>
+  </section>
+
+  <section id="stage" class="stage">
+    <video id="video" muted playsinline autoplay></video>
+    <img id="frame" alt="" style="display: none" />
+    <div class="hud">
+      <span id="hudStatus" class="status">Connecting...</span>
+      <span class="row">
+        <button id="netBtn">Network</button>
+        <button id="fsBtn">Fullscreen</button>
+      </span>
+    </div>
+    <div id="netpanel" class="netpanel">
+      <h2>Your connection</h2>
+      <dl class="kv" id="netInfo"></dl>
+    </div>
+  </section>
+  <script type="module" src="/viewer.js"></script>
+</body>
+</html>

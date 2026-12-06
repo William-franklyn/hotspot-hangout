@@ -1,0 +1,22 @@
+{
+  "name": "hotspot-hangout",
+  "version": "0.1.0",
+  "description": "Offline LAN screen broadcaster built to demonstrate core networking concepts: TCP vs UDP, subnets, broadcast discovery, NAT, RTT and backpressure.",
+  "type": "module",
+  "main": "server/index.js",
+  "scripts": {
+    "start": "node server/index.js",
+    "discover": "node tools/discover.js",
+    "probe": "node tools/probe.js",
+    "test": "node tools/selftest.js"
+  },
+  "author": "William Frank Mahunda",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "qrcode": "^1.5.4",
+    "ws": "^8.18.0"
+  }
+}
