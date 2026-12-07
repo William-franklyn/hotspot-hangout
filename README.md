@@ -373,12 +373,15 @@ flowchart LR
     end
 ```
 
-Example output:
+Real run (Windows laptop probing its own Wi-Fi IP, so packets stay inside the laptop and never cross the air):
 
 ```text
-│ UDP echo   │ '200/200' │ '0.0'               │ '1.92' │ '6.10' │ '48.3' │ '2.4' │ 0                      │
-│ TCP (HTTP) │ '200/200' │ '0 (retransmitted)' │ '2.40' │ '9.85' │ '212'  │ '5.9' │ '0 (reordered by TCP)' │
+(index)      delivered  loss %                min ms  avg ms  max ms  jitter ms  out of order
+UDP echo     100/100    0.0                   0.41    0.75    5.54    0.27       0
+TCP (HTTP)   100/100    0 (retransmitted)     0.73    2.44    64.62   1.95       0 (reordered by TCP)
 ```
+
+Even with no real network in the way, TCP + HTTP is about 3× slower on average than a bare UDP echo. Each HTTP request has to be parsed, routed and answered with headers, while the UDP echo just bounces bytes back. The one 64 ms spike is the laptop being busy for a moment (Node's event loop or Windows scheduling), not packet loss. Run it from a second device over Wi-Fi to see the air link's real loss and delay.
 
 How to read it:
 
