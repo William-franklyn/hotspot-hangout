@@ -375,6 +375,10 @@ flowchart LR
 
 Real run (Windows laptop probing its own Wi-Fi IP, so packets stay inside the laptop and never cross the air):
 
+![npm run probe results: UDP echo vs TCP (HTTP)](docs/probe-results.png)
+
+The same numbers as text:
+
 ```text
 (index)      delivered  loss %                min ms  avg ms  max ms  jitter ms  out of order
 UDP echo     100/100    0.0                   0.41    0.75    5.54    0.27       0
