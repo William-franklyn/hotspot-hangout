@@ -35,6 +35,9 @@ $('joinBtn').onclick = () => {
   $('stage').style.display = 'block';
   $(mode === 'video' ? 'video' : 'frame').style.display = 'block';
   $(mode === 'video' ? 'frame' : 'video').style.display = 'none';
+  // Browsers only allow sound after the user taps something. This tap counts,
+  // so we unmute now, and playback can start with sound later.
+  $('video').muted = !soundWanted;
   connect();
   loadWhoami();
 };
@@ -85,20 +88,50 @@ let sourceBuffer = null;
 let queue = [];
 let jumpToLive = false;
 
+// ---------------- sound ----------------
+let soundWanted = true; // the viewer's choice; the button toggles it
+let streamHasAudio = false; // does the host's stream carry an audio track?
+
+function updateSoundButton() {
+  const btn = $('soundBtn');
+  btn.style.display = mode === 'video' && streamHasAudio ? '' : 'none';
+  btn.textContent = $('video').muted ? 'Sound: off' : 'Sound: on';
+}
+
+$('soundBtn').onclick = (e) => {
+  e.stopPropagation();
+  soundWanted = $('video').muted; // flip: if muted now, the user wants sound
+  $('video').muted = !soundWanted;
+  $('video').play().catch(() => {});
+  updateSoundButton();
+};
+
 function resetVideo(mime, catchUp) {
   queue = [];
   sourceBuffer = null;
   jumpToLive = Boolean(catchUp);
+  // The host's mime string says which codecs are inside, e.g. "video/webm;codecs=vp8,opus".
+  streamHasAudio = /opus|vorbis/i.test(mime);
   mediaSource = new MediaSource();
   const video = $('video');
   video.src = URL.createObjectURL(mediaSource);
   mediaSource.addEventListener('sourceopen', () => {
+    // One SourceBuffer can hold both the video and the audio track of a WebM stream.
     sourceBuffer = mediaSource.addSourceBuffer(mime);
     sourceBuffer.mode = 'sequence'; // play chunks in arrival order, ignore their timestamps
     sourceBuffer.addEventListener('updateend', pump);
     pump();
   }, { once: true });
-  video.play().catch(() => setHud('Tap the screen to start playback'));
+  video.muted = !soundWanted;
+  video.play().catch(() => {
+    // Autoplay WITH sound was blocked. Play muted so the picture still shows,
+    // and let the user turn sound on with one tap.
+    video.muted = true;
+    video.play().catch(() => setHud('Tap the screen to start playback'));
+    if (streamHasAudio) setHud('Live (tap "Sound" to hear it)');
+    updateSoundButton();
+  });
+  updateSoundButton();
 }
 
 function appendVideo(buf) {
@@ -169,6 +202,7 @@ setInterval(() => {
     ['Download', `${net.kbps} kbps`],
     ['Transport', 'WebSocket over TCP'],
     ['Mode', mode],
+    ['Audio', mode !== 'video' ? 'not in frames mode' : streamHasAudio ? ($('video').muted ? 'in stream, muted' : 'Opus, playing') : 'host sends none'],
   ];
   $('netInfo').innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');
 }, 1000);

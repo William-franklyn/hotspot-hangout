@@ -63,7 +63,7 @@ npm start          # from here on, works offline
 Then:
 
 1. On the **same laptop**, open **http://localhost:8080/host** in Chrome, Edge or Firefox.
-2. Click **Share screen** and choose a screen or window. The badge turns **LIVE**.
+2. Tick **Screen audio** and/or **Microphone** if you want sound, then click **Share screen** and choose a screen, window or tab. To include sound, turn on **Share tab audio** / **Share system audio** in the browser's picker. The badge turns **LIVE**.
 3. Viewers connect to the same Wi-Fi/hotspot and **scan the QR code** (or type the Viewer URL shown in the terminal).
 4. They type a name and tap **Join stream**.
 
@@ -159,7 +159,10 @@ Not every browser can play the same kind of stream, so the host can encode in tw
 ```mermaid
 flowchart TD
     A["Screen capture<br/>getDisplayMedia"] --> B{"Who is watching?"}
-    B -- "video viewers > 0" --> C["MediaRecorder<br/>WebM / VP8, chunk every 200 ms"]
+    SA["Screen audio"] --> MIX["Web Audio mixer<br/>one audio track"]
+    MIC["Microphone"] --> MIX
+    MIX --> C
+    B -- "video viewers > 0" --> C["MediaRecorder<br/>WebM: VP8 video + Opus audio<br/>chunk every 200 ms"]
     B -- "frames viewers > 0" --> D["Canvas snapshot<br/>JPEG, 6 per second"]
     C --> E["Send: 0x01 + chunk"]
     D --> F["Send: 0x02 + image"]
@@ -172,7 +175,8 @@ flowchart TD
 | | **Video mode** | **Frames mode** |
 | :--- | :--- | :--- |
 | Used by | Chrome, Edge, Firefox, Android | iPhone Safari, older browsers |
-| Format | WebM video (VP8 codec) | Separate JPEG pictures |
+| Format | WebM (VP8 video + Opus audio) | Separate JPEG pictures |
+| Sound | Yes, if the host shares it | No, picture only |
 | Smoothness | Smooth, about 24 fps | About 6 fps |
 | Bandwidth | Lower (about 0.8 to 3 Mbps, you choose) | Higher per frame |
 | If one piece is lost | **Breaks the video.** Each chunk depends on the ones before it. | **No problem.** Each picture stands alone. |
@@ -180,6 +184,24 @@ flowchart TD
 That last row matters for networking. Video chunks are **dependent** data, so they need reliable, in-order delivery. JPEG frames are **independent**, so dropping one is fine because the next replaces it. This is the same reason real-time media often uses UDP while file downloads use TCP.
 
 Force a mode by opening the viewer URL with `?mode=frames` or `?mode=video`.
+
+### Sound
+
+The host can send **screen audio** (a video or song playing on the laptop), **microphone** (the presenter's voice), or both.
+
+```mermaid
+flowchart LR
+    T["Screen / tab audio<br/>(no echo cancelling, keeps music clean)"] --> M["AudioContext mixer"]
+    V["Microphone<br/>(echo + noise cancelling on)"] --> M
+    M --> R["MediaRecorder<br/>video/webm;codecs=vp8,opus<br/>Opus at 96 kbps"]
+    R --> W["Viewer: one SourceBuffer<br/>plays picture + sound together"]
+```
+
+- **Why mix?** MediaRecorder records only one audio track, so both sources are combined with the Web Audio API first.
+- **Why Opus?** It's the standard low-delay audio codec for the web. At 96 kbps it adds less than 10% to a 1.5 Mbps video stream.
+- **Lip sync:** sound and picture travel inside the same WebM chunks, so they stay in sync automatically.
+- **Autoplay rules:** browsers only play sound after the user taps something. Tapping **Join stream** counts. If a browser still blocks it, the video plays muted and the viewer taps **Sound** once.
+- The viewer's **Network** panel shows whether the stream carries audio.
 
 **Late joiners:** the server keeps the current video "epoch" (the WebM header plus recent chunks, up to 4 MB). A new viewer gets that replay and jumps straight to the live edge, so nobody else's video has to restart.
 
@@ -548,7 +570,9 @@ It was also tested by hand in Chrome (1080p video playback and JPEG mode) and on
 
 **Limitations**
 
-- Screen only, no audio (on purpose: no echo in a classroom).
+- Sound only reaches video-mode viewers. iPhone viewers (frames mode) get the picture only.
+- On macOS, Chrome can share sound from a **browser tab** but not from the whole computer. On Windows and ChromeOS, "Share system audio" works for the whole screen.
+- In one room, keep the microphone off or viewers' speakers low, or you'll get echo and feedback.
 - One presenter at a time.
 - Plain HTTP, not HTTPS. Traffic on the local network is not encrypted; use a PIN and a password-protected hotspot.
 - The landing page in `site/` is just a website. The app itself must run on a laptop on the local network; it can't be hosted online.

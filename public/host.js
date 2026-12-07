@@ -42,33 +42,79 @@ function sendBinary(type, arrayBuffer) {
 }
 
 // ---------------- capture ----------------
+// `stream` is what the screen picker gave us (picture + maybe screen sound).
+// `recordStream` is what we actually encode: the picture plus ONE mixed audio
+// track (screen sound and/or microphone), built with the Web Audio API.
+let recordStream = null;
+let micStream = null;
+let audioCtx = null;
+
 async function startShare() {
+  const wantScreenAudio = $('optScreenAudio').checked;
+  const wantMic = $('optMic').checked;
   try {
     stream = await navigator.mediaDevices.getDisplayMedia({
       video: { frameRate: { ideal: 24, max: 30 }, width: { max: 1920 }, height: { max: 1080 } },
-      audio: false,
+      // Ask for the sound too. Turn off echo cancellation and other voice
+      // processing, which would make music and video sound worse.
+      audio: wantScreenAudio ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false } : false,
+      systemAudio: 'include', // Chrome hint: offer "share system audio" when sharing a whole screen
     });
   } catch (err) {
     alert('Screen capture was cancelled or blocked: ' + err.message);
     return;
   }
-  $('preview').srcObject = stream;
+
+  if (wantMic) {
+    try {
+      // Voice processing stays ON for the mic: it removes echo and background hum.
+      micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+    } catch (err) {
+      alert('Microphone blocked or not found, sharing without it: ' + err.message);
+    }
+  }
+
+  recordStream = buildRecordStream();
+  $('preview').srcObject = stream; // the preview stays muted so you don't hear yourself twice
   stream.getVideoTracks()[0].addEventListener('ended', stopShare); // user clicked browser's "Stop sharing"
   $('shareBtn').disabled = true;
   $('stopBtn').disabled = false;
+  $('optScreenAudio').disabled = $('optMic').disabled = true;
   setBadge(true);
   ws.send(JSON.stringify({ type: 'live' }));
   onDemand({ ...demand, restart: true });
+}
+
+// Mix every audio source into one track. MediaRecorder records only one audio
+// track, so screen sound and mic have to be combined first.
+function buildRecordStream() {
+  const sources = [stream, micStream].filter((s) => s && s.getAudioTracks().length);
+  const videoTrack = stream.getVideoTracks()[0];
+  const labels = [];
+  if (stream.getAudioTracks().length) labels.push('screen audio');
+  if (micStream?.getAudioTracks().length) labels.push('microphone');
+  $('audioInfo').textContent = labels.length
+    ? `Sending sound: ${labels.join(' + ')} (Opus). iPhone viewers (frames mode) get picture only.`
+    : 'No sound is being sent. If you wanted screen audio, stop and share again, and turn on "Share audio" in the picker.';
+  if (!sources.length) return new MediaStream([videoTrack]);
+
+  audioCtx = new AudioContext();
+  const mixOut = audioCtx.createMediaStreamDestination();
+  for (const s of sources) audioCtx.createMediaStreamSource(s).connect(mixOut);
+  return new MediaStream([videoTrack, ...mixOut.stream.getAudioTracks()]);
 }
 
 function stopShare() {
   stopRecorder();
   stopFrames();
   stream?.getTracks().forEach((t) => t.stop());
-  stream = null;
+  micStream?.getTracks().forEach((t) => t.stop());
+  audioCtx?.close();
+  stream = micStream = recordStream = audioCtx = null;
   $('preview').srcObject = null;
   $('shareBtn').disabled = false;
   $('stopBtn').disabled = true;
+  $('optScreenAudio').disabled = $('optMic').disabled = false;
   setBadge(false);
   if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'stopped' }));
 }
@@ -84,20 +130,29 @@ function onDemand(msg) {
 }
 
 // ---------------- video path (MediaRecorder -> WebM chunks) ----------------
-function pickMime() {
-  const options = ['video/webm;codecs=vp8', 'video/webm;codecs=vp9', 'video/webm'];
+// With sound we need a codec string that names BOTH codecs: VP8 for the
+// picture, Opus for the audio. Viewers use this exact string to set up their player.
+function pickMime(hasAudio) {
+  const options = hasAudio
+    ? ['video/webm;codecs=vp8,opus', 'video/webm;codecs=vp9,opus', 'video/webm']
+    : ['video/webm;codecs=vp8', 'video/webm;codecs=vp9', 'video/webm'];
   return options.find((m) => MediaRecorder.isTypeSupported(m)) || '';
 }
 
 function startRecorder() {
   stopRecorder();
-  const mime = pickMime();
+  const hasAudio = recordStream.getAudioTracks().length > 0;
+  const mime = pickMime(hasAudio);
   if (!mime) {
     console.warn('MediaRecorder WebM not supported in this browser; only frames mode will work.');
     return;
   }
   const gen = ++recorderGen;
-  recorder = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: Number($('bitrate').value) });
+  recorder = new MediaRecorder(recordStream, {
+    mimeType: mime,
+    videoBitsPerSecond: Number($('bitrate').value),
+    audioBitsPerSecond: 96000, // 96 kbps Opus: clear voice and decent music, small next to the video
+  });
   // Tell the server a new "epoch" starts. The very next chunk contains the
   // WebM header (init segment) every viewer needs before it can decode.
   ws.send(JSON.stringify({ type: 'video_start', mime }));
