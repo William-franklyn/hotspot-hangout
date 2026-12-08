@@ -79,6 +79,25 @@ npm start -- --title "Net Lab 3"    # title shown to viewers
 npm start -- --no-udp               # turn off discovery and echo
 ```
 
+### Desktop app (for non-technical users)
+
+The quick start above is for developers. A teacher shouldn't have to touch a terminal, so there's also an Electron wrapper in [`desktop/`](desktop/). It starts the server and opens the dashboard on its own — the user just double-clicks the app icon.
+
+Build the Windows installer (do this once, on a Windows machine with Node.js installed):
+
+```bash
+npm install          # installs Electron + electron-builder too
+npm run desktop      # try it right now, no packaging
+npm run dist         # build the installer into dist/
+```
+
+`npm run dist` produces an installer in `dist/` (e.g. `Hotspot Hangout Setup 0.1.0.exe`). The teacher runs that once, then launches the app from the Start menu or desktop.
+
+Notes:
+- Windows shows an **"unknown publisher"** warning because the app isn't code-signed. Signing costs money and can be added later; for now, click **More info → Run anyway**.
+- v1 shares the **whole primary screen**. A screen/window picker can be added later.
+- The app still only works on the **local network** — it does not put the stream on the internet.
+
 ---
 
 ## 3. The big picture
