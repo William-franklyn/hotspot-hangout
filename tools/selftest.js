@@ -60,13 +60,21 @@ try {
   check(demand && demand.video === 1 && demand.frames === 1, 'host told about 1 video + 1 frames viewer');
   check(hostMsgs.some((m) => m.type === 'demand' && m.restart), 'host asked to start a recorder epoch');
 
-  host.send(JSON.stringify({ type: 'video_start', mime: 'video/webm;codecs=vp8' }));
+  host.send(JSON.stringify({ type: 'video_start', mime: 'video/webm;codecs=vp8,opus' }));
   for (let i = 0; i < 5; i++) host.send(Buffer.concat([Buffer.from([0x01]), Buffer.alloc(1000, i)]));
-  host.send(Buffer.concat([Buffer.from([0x02]), Buffer.alloc(500, 9)]));
+  host.send(Buffer.concat([Buffer.from([0x02]), Buffer.alloc(500, 9)])); // one JPEG frame
+  host.send(JSON.stringify({ type: 'audio_meta', rate: 48000 }));
+  host.send(Buffer.concat([Buffer.from([0x03]), Buffer.alloc(200, 7)])); // one PCM audio chunk
   await sleep(300);
   check(v1.got.json.some((m) => m.type === 'video_start'), 'video viewer got video_start');
   check(v1.got.bin.length === 5 && v1.got.bin[0].length === 1000, 'video viewer got 5 chunks without the 1-byte header');
-  check(f1.got.bin.length === 1 && f1.got.bin[0].length === 500, 'frames viewer got the JPEG only');
+  check(v1.got.bin.every((b) => b.length === 1000), 'video viewer got NO audio/frames (sound is inside its WebM)');
+  // Frames viewer gets tagged messages: [0x02]+JPEG (501) and [0x03]+PCM (201)
+  const jpeg = f1.got.bin.find((b) => b[0] === 0x02);
+  const pcm = f1.got.bin.find((b) => b[0] === 0x03);
+  check(jpeg && jpeg.length === 501, 'frames viewer got the tagged JPEG (0x02 + 500 bytes)');
+  check(pcm && pcm.length === 201, 'frames viewer got the tagged PCM audio (0x03 + 200 bytes)');
+  check(f1.got.json.some((m) => m.type === 'audio_meta' && m.rate === 48000), 'frames viewer got audio_meta with sample rate');
 
   // late joiner should get the cached epoch
   const v2 = openViewer('video', 'carol');
@@ -74,11 +82,17 @@ try {
   await sleep(300);
   check(v2.got.json.some((m) => m.type === 'video_start' && m.catchUp) && v2.got.bin.length === 5, 'late joiner replayed cached epoch');
 
+  // a frames viewer joining AFTER audio started should still learn the sample rate
+  const f2 = openViewer('frames', 'dina');
+  await f2.ready;
+  await sleep(300);
+  check(f2.got.json.some((m) => m.type === 'audio_meta' && m.rate === 48000), 'late frames joiner got cached audio_meta');
+
   await sleep(2300);
   const stats = hostMsgs.filter((m) => m.type === 'stats').pop();
   const alice = stats?.viewers.find((v) => v.name === 'alice');
   check(alice && typeof alice.rtt === 'number', `RTT measured (${alice?.rtt} ms)`);
-  check(alice && alice.sharedIp === 3, 'NAT grouping counts 3 viewers on one source IP');
+  check(alice && alice.sharedIp === 4, 'NAT grouping counts 4 viewers on one source IP');
 
   // ---- PIN ----
   await fetch(`${base}/api/host/settings`, { method: 'POST', body: JSON.stringify({ pin: '4321' }) });

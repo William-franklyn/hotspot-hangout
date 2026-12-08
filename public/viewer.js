@@ -1,10 +1,15 @@
 // viewer.js: runs on students' phones/laptops at http://HOST_IP:PORT/
 // Two playback modes:
-//   video  -> WebM chunks fed into MediaSource (smooth, low bandwidth)
-//   frames -> independent JPEG images (works everywhere, e.g. iPhone Safari)
+//   video  -> WebM chunks fed into MediaSource (smooth, low bandwidth); sound is inside the WebM
+//   frames -> independent JPEG images (works everywhere, e.g. iPhone Safari); sound arrives
+//             separately as raw PCM and is played with the Web Audio API
+// In frames mode each binary message starts with a 1-byte tag: 0x02 = JPEG, 0x03 = audio.
 
 const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
+
+const TAG_FRAME = 0x02;
+const TAG_AUDIO = 0x03;
 
 const VIDEO_MIME_TEST = 'video/webm; codecs="vp8"';
 const canUseVideo = 'MediaSource' in window && MediaSource.isTypeSupported(VIDEO_MIME_TEST);
@@ -36,8 +41,9 @@ $('joinBtn').onclick = () => {
   $(mode === 'video' ? 'video' : 'frame').style.display = 'block';
   $(mode === 'video' ? 'frame' : 'video').style.display = 'none';
   // Browsers only allow sound after the user taps something. This tap counts,
-  // so we unmute now, and playback can start with sound later.
+  // so we unmute video now, and for frames mode we unlock the audio engine here.
   $('video').muted = !soundWanted;
+  if (mode === 'frames') ensureAudio();
   connect();
   loadWhoami();
 };
@@ -52,7 +58,13 @@ function connect() {
   ws.onmessage = (e) => {
     if (typeof e.data !== 'string') {
       net.bytes += e.data.byteLength;
-      return mode === 'video' ? appendVideo(e.data) : showFrame(e.data);
+      if (mode === 'video') return appendVideo(e.data);
+      // Frames mode: read the 1-byte tag, then the payload.
+      const tag = new Uint8Array(e.data, 0, 1)[0];
+      const payload = e.data.slice(1);
+      if (tag === TAG_FRAME) showFrame(payload);
+      else if (tag === TAG_AUDIO) playPcm(payload);
+      return;
     }
     const msg = JSON.parse(e.data);
     if (msg.type === 'hello') {
@@ -65,6 +77,12 @@ function connect() {
     } else if (msg.type === 'video_start') {
       resetVideo(msg.mime, msg.catchUp);
       setHud('Live');
+    } else if (msg.type === 'audio_meta') {
+      // The host told us the PCM sample rate. Set up the audio engine and show the Sound button.
+      audioRate = msg.rate;
+      ensureAudio();
+      audioCtx.resume().catch(() => {});
+      updateSoundButton();
     } else if (msg.type === 'stopped') {
       setHud('Host is not sharing right now');
     }
@@ -89,22 +107,81 @@ let queue = [];
 let jumpToLive = false;
 
 // ---------------- sound ----------------
+// Video mode: sound rides inside the <video>, so we mute/unmute that element.
+// Frames mode: sound comes as PCM, so we play it through a Web Audio gain node
+// and turn it up or down there. The Sound button works the same way for both.
 let soundWanted = true; // the viewer's choice; the button toggles it
-let streamHasAudio = false; // does the host's stream carry an audio track?
+let streamHasAudio = false; // video mode: does the WebM carry an audio track?
+
+// Web Audio playback state (frames mode)
+let audioCtx = null;
+let audioGain = null;
+let audioRate = 0; // PCM sample rate announced by the host, 0 = no audio yet
+let nextPlayTime = 0; // when the next audio chunk should start, in the context's clock
+
+function thisModeHasAudio() {
+  return mode === 'video' ? streamHasAudio : audioRate > 0;
+}
+
+function isMuted() {
+  return mode === 'video' ? $('video').muted : !soundWanted;
+}
+
+function applyMute(muted) {
+  soundWanted = !muted;
+  if (mode === 'video') {
+    $('video').muted = muted;
+    $('video').play().catch(() => {});
+  } else if (audioGain) {
+    audioGain.gain.value = muted ? 0 : 1;
+    audioCtx.resume().catch(() => {});
+  }
+}
 
 function updateSoundButton() {
   const btn = $('soundBtn');
-  btn.style.display = mode === 'video' && streamHasAudio ? '' : 'none';
-  btn.textContent = $('video').muted ? 'Sound: off' : 'Sound: on';
+  btn.style.display = thisModeHasAudio() ? '' : 'none';
+  btn.textContent = isMuted() ? 'Sound: off' : 'Sound: on';
 }
 
 $('soundBtn').onclick = (e) => {
   e.stopPropagation();
-  soundWanted = $('video').muted; // flip: if muted now, the user wants sound
-  $('video').muted = !soundWanted;
-  $('video').play().catch(() => {});
+  applyMute(!isMuted());
   updateSoundButton();
 };
+
+// Create the audio engine. Must be called from a user gesture (the Join tap) so
+// iOS Safari allows sound. A gain node lets the Sound button mute without
+// tearing anything down.
+function ensureAudio() {
+  if (audioCtx) return;
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  audioCtx = new Ctx();
+  audioGain = audioCtx.createGain();
+  audioGain.gain.value = soundWanted ? 1 : 0;
+  audioGain.connect(audioCtx.destination);
+}
+
+// Play one PCM chunk (16-bit signed samples). Each chunk is scheduled to start
+// right when the previous one ends, so the sound is gapless. If we fall behind
+// or run too far ahead, we nudge back toward the live edge.
+function playPcm(buf) {
+  if (!audioCtx || !audioRate) return;
+  const int16 = new Int16Array(buf);
+  const f32 = new Float32Array(int16.length);
+  for (let i = 0; i < int16.length; i++) f32[i] = int16[i] / 0x8000; // back to -1..1
+  const ab = audioCtx.createBuffer(1, f32.length, audioRate);
+  ab.copyToChannel(f32, 0);
+  const node = audioCtx.createBufferSource();
+  node.buffer = ab;
+  node.connect(audioGain);
+
+  const now = audioCtx.currentTime;
+  if (nextPlayTime < now + 0.05) nextPlayTime = now + 0.05; // fell behind: restart just ahead of now
+  if (nextPlayTime > now + 0.5) nextPlayTime = now + 0.2; // too far ahead: trim the backlog
+  node.start(nextPlayTime);
+  nextPlayTime += ab.duration;
+}
 
 function resetVideo(mime, catchUp) {
   queue = [];
@@ -202,7 +279,7 @@ setInterval(() => {
     ['Download', `${net.kbps} kbps`],
     ['Transport', 'WebSocket over TCP'],
     ['Mode', mode],
-    ['Audio', mode !== 'video' ? 'not in frames mode' : streamHasAudio ? ($('video').muted ? 'in stream, muted' : 'Opus, playing') : 'host sends none'],
+    ['Audio', !thisModeHasAudio() ? 'host sends none' : isMuted() ? 'available, muted' : mode === 'video' ? 'Opus, playing' : `PCM ${audioRate} Hz, playing`],
   ];
   $('netInfo').innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');
 }, 1000);

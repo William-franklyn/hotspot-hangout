@@ -175,8 +175,8 @@ flowchart TD
 | | **Video mode** | **Frames mode** |
 | :--- | :--- | :--- |
 | Used by | Chrome, Edge, Firefox, Android | iPhone Safari, older browsers |
-| Format | WebM (VP8 video + Opus audio) | Separate JPEG pictures |
-| Sound | Yes, if the host shares it | No, picture only |
+| Format | WebM (VP8 video + Opus audio) | Separate JPEG pictures + raw PCM audio |
+| Sound | Yes, inside the WebM | Yes, as a separate audio stream |
 | Smoothness | Smooth, about 24 fps | About 6 fps |
 | Bandwidth | Lower (about 0.8 to 3 Mbps, you choose) | Higher per frame |
 | If one piece is lost | **Breaks the video.** Each chunk depends on the ones before it. | **No problem.** Each picture stands alone. |
@@ -187,21 +187,24 @@ Force a mode by opening the viewer URL with `?mode=frames` or `?mode=video`.
 
 ### Sound
 
-The host can send **screen audio** (a video or song playing on the laptop), **microphone** (the presenter's voice), or both.
+The host can send **screen audio** (a video or song playing on the laptop), **microphone** (the presenter's voice), or both. Sound reaches **both** kinds of viewer, but by two different routes, because an iPhone can't decode the WebM video the others use.
 
 ```mermaid
 flowchart LR
-    T["Screen / tab audio<br/>(no echo cancelling, keeps music clean)"] --> M["AudioContext mixer"]
+    T["Screen / tab audio<br/>(no echo cancelling, keeps music clean)"] --> M["AudioContext mixer<br/>one audio track"]
     V["Microphone<br/>(echo + noise cancelling on)"] --> M
-    M --> R["MediaRecorder<br/>video/webm;codecs=vp8,opus<br/>Opus at 96 kbps"]
-    R --> W["Viewer: one SourceBuffer<br/>plays picture + sound together"]
+    M --> R["MediaRecorder<br/>VP8 + Opus, 96 kbps"]
+    M --> P["PCM tap<br/>raw 16-bit samples"]
+    R --> WV["Video viewers<br/>sound inside the WebM"]
+    P --> WF["Frames viewers (iPhone)<br/>Web Audio plays the samples"]
 ```
 
-- **Why mix?** MediaRecorder records only one audio track, so both sources are combined with the Web Audio API first.
-- **Why Opus?** It's the standard low-delay audio codec for the web. At 96 kbps it adds less than 10% to a 1.5 Mbps video stream.
-- **Lip sync:** sound and picture travel inside the same WebM chunks, so they stay in sync automatically.
-- **Autoplay rules:** browsers only play sound after the user taps something. Tapping **Join stream** counts. If a browser still blocks it, the video plays muted and the viewer taps **Sound** once.
-- The viewer's **Network** panel shows whether the stream carries audio.
+- **Why mix?** A recorder handles only one audio track, so screen sound and mic are combined with the Web Audio API first.
+- **Video viewers** get sound the efficient way: Opus packed inside the same WebM chunks as the picture, so it stays in sync automatically and adds under 10% to the bandwidth.
+- **Frames viewers (iPhone)** can't play WebM, so the host also taps the mixed audio as **raw PCM** (plain 16-bit samples) and streams it separately. The phone plays those samples with the Web Audio API, scheduling each chunk right after the last so the sound is gapless. This costs more bandwidth (no compression), which is fine on a local network.
+- **One socket, two kinds of data:** a frames viewer now receives both pictures and sound on the same connection, so each binary message starts with a 1-byte tag (`0x02` = JPEG, `0x03` = audio) to tell them apart.
+- **Autoplay rules:** browsers only play sound after the user taps something. Tapping **Join stream** counts, and on iPhone it also unlocks the Web Audio engine. If a browser still blocks it, the viewer taps the **Sound** button once.
+- The viewer's **Network** panel shows whether sound is arriving and in which form.
 
 **Late joiners:** the server keeps the current video "epoch" (the WebM header plus recent chunks, up to 4 MB). A new viewer gets that replay and jumps straight to the live edge, so nobody else's video has to restart.
 
@@ -478,21 +481,28 @@ sudo ufw allow 41234:41235/udp
 
 **Binary messages** (host → server → viewer):
 
-| First byte | Payload | Server forwards to viewers as |
+Host → server, first byte tells the server what it is:
+
+| First byte | Payload | Goes to |
 | :--- | :--- | :--- |
-| `0x01` | WebM chunk | The chunk, header removed |
-| `0x02` | JPEG image | The image, header removed |
+| `0x01` | WebM chunk | Video viewers (raw, header removed) |
+| `0x02` | JPEG image | Frames viewers (re-tagged, see below) |
+| `0x03` | PCM audio (16-bit samples) | Frames viewers (re-tagged, see below) |
+
+Server → frames viewer: because a frames viewer gets both pictures and sound on one socket, each binary message keeps a 1-byte tag: `0x02` = JPEG, `0x03` = PCM audio. Video viewers get raw WebM with no tag (their sound is inside it).
 
 **JSON messages:**
 
 | Direction | `type` | Meaning |
 | :--- | :--- | :--- |
 | host → server | `video_start` | New recorder epoch begins; next chunk is the WebM header |
+| host → server | `audio_meta` | Announces PCM `rate` (sample rate) for frames viewers |
 | host → server | `live` / `stopped` | Sharing started / stopped |
 | server → host | `demand` | How many video and frames viewers; `restart` asks for a new epoch |
 | server → host | `stats` | Network Inspector rows, every second |
 | server → viewer | `hello` | Your IP and port as the server sees them |
 | server → viewer | `video_start` | Reset the player; `catchUp: true` means jump to live edge |
+| server → viewer | `audio_meta` | PCM sample rate, so frames viewers can play the audio |
 | server → viewer | `ping` | Includes your last RTT and jitter |
 | viewer → server | `pong` | Echoes the ping's `seq` |
 
@@ -577,7 +587,7 @@ It was also tested by hand in Chrome (1080p video playback and JPEG mode) and on
 
 **Limitations**
 
-- Sound only reaches video-mode viewers. iPhone viewers (frames mode) get the picture only.
+- Sound reaches both video and frames (iPhone) viewers, but the frames audio is uncompressed PCM, so it uses more bandwidth than the Opus audio video viewers get. Fine on a LAN.
 - On macOS, Chrome can share sound from a **browser tab** but not from the whole computer. On Windows and ChromeOS, "Share system audio" works for the whole screen.
 - In one room, keep the microphone off or viewers' speakers low, or you'll get echo and feedback.
 - One presenter at a time.

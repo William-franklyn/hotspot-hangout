@@ -7,6 +7,7 @@
 const $ = (id) => document.getElementById(id);
 const MSG_VIDEO = 0x01;
 const MSG_FRAME = 0x02;
+const MSG_AUDIO = 0x03; // raw PCM, sent to frames-mode viewers (iPhone) that can't play WebM sound
 
 let ws = null;
 let stream = null;
@@ -94,7 +95,7 @@ function buildRecordStream() {
   if (stream.getAudioTracks().length) labels.push('screen audio');
   if (micStream?.getAudioTracks().length) labels.push('microphone');
   $('audioInfo').textContent = labels.length
-    ? `Sending sound: ${labels.join(' + ')} (Opus). iPhone viewers (frames mode) get picture only.`
+    ? `Sending sound: ${labels.join(' + ')}. Opus to video viewers, raw PCM to iPhone viewers.`
     : 'No sound is being sent. If you wanted screen audio, stop and share again, and turn on "Share audio" in the picker.';
   if (!sources.length) return new MediaStream([videoTrack]);
 
@@ -107,6 +108,7 @@ function buildRecordStream() {
 function stopShare() {
   stopRecorder();
   stopFrames();
+  stopPcm();
   stream?.getTracks().forEach((t) => t.stop());
   micStream?.getTracks().forEach((t) => t.stop());
   audioCtx?.close();
@@ -125,8 +127,59 @@ function onDemand(msg) {
   if (!stream) return;
   if (demand.video > 0 && (!recorder || msg.restart)) startRecorder();
   if (demand.video === 0) stopRecorder();
-  if (demand.frames > 0) startFrames();
-  else stopFrames();
+  if (demand.frames > 0) {
+    startFrames();
+    startPcm(); // iPhone viewers get sound as raw PCM, since they can't decode WebM audio
+  } else {
+    stopFrames();
+    stopPcm();
+  }
+}
+
+// ---------------- PCM audio path (for frames-mode / iPhone viewers) ----------------
+// Video viewers get sound inside the WebM stream. Frames viewers can't decode that,
+// so we grab the mixed audio as raw samples and send them to be played with Web Audio.
+let pcmCtx = null;
+let pcmNode = null;
+
+function startPcm() {
+  if (pcmCtx || !recordStream) return;
+  const audioTracks = recordStream.getAudioTracks();
+  if (!audioTracks.length) return; // nothing to send if the host shared no sound
+
+  pcmCtx = new AudioContext();
+  const src = pcmCtx.createMediaStreamSource(new MediaStream(audioTracks));
+  // ScriptProcessorNode is old but works everywhere and needs no extra file.
+  // It hands us the raw samples 4096 at a time.
+  pcmNode = pcmCtx.createScriptProcessor(4096, 1, 1);
+  pcmNode.onaudioprocess = (e) => {
+    const input = e.inputBuffer.getChannelData(0); // Float32 samples, -1 to 1
+    const pcm = new Int16Array(input.length); // convert to 16-bit, the common wire format
+    for (let i = 0; i < input.length; i++) {
+      const s = Math.max(-1, Math.min(1, input[i]));
+      pcm[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+    }
+    sendBinary(MSG_AUDIO, pcm.buffer);
+  };
+  // The node only runs when connected to the speakers, but gain 0 means the
+  // presenter doesn't hear their own audio twice.
+  const silent = pcmCtx.createGain();
+  silent.gain.value = 0;
+  src.connect(pcmNode);
+  pcmNode.connect(silent);
+  silent.connect(pcmCtx.destination);
+  // Tell the server (and through it, the phones) what sample rate to expect.
+  ws.send(JSON.stringify({ type: 'audio_meta', rate: pcmCtx.sampleRate }));
+}
+
+function stopPcm() {
+  if (!pcmCtx) return;
+  try {
+    pcmNode.onaudioprocess = null;
+    pcmNode.disconnect();
+  } catch {}
+  pcmCtx.close();
+  pcmCtx = pcmNode = null;
 }
 
 // ---------------- video path (MediaRecorder -> WebM chunks) ----------------

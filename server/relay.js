@@ -10,6 +10,11 @@ import { sameSubnet } from './net-utils.js';
 
 const MSG_VIDEO = 0x01; // WebM chunk from MediaRecorder (depends on previous chunks)
 const MSG_FRAME = 0x02; // standalone JPEG image (independent of other frames)
+const MSG_AUDIO = 0x03; // raw PCM audio for frames-mode viewers (iPhone), which can't play WebM sound
+
+// Frames-mode viewers get a mix of JPEG pictures and PCM audio on one socket,
+// so each message they receive starts with a 1-byte tag telling them which it is.
+const AUDIO_BACKLOG_LIMIT = 400 * 1024;
 
 const VIDEO_BACKLOG_LIMIT = 1.5 * 1024 * 1024; // bytes waiting in a viewer's TCP send buffer
 const FRAME_BACKLOG_LIMIT = 300 * 1024;
@@ -38,6 +43,7 @@ export class RelayHub {
     this.videoCache = []; // [init segment, chunk, chunk, ...] for the current epoch
     this.videoCacheBytes = 0;
     this.lastFrame = null;
+    this.audioRate = 0; // PCM sample rate the host is sending, 0 = no audio for frames viewers
     this.live = false;
     this.restartTimer = null;
 
@@ -81,6 +87,7 @@ export class RelayHub {
         const payload = data.subarray(1);
         if (type === MSG_VIDEO) this.onVideoChunk(payload);
         else if (type === MSG_FRAME) this.onFrame(payload);
+        else if (type === MSG_AUDIO) this.onAudio(payload);
         return;
       }
       let msg;
@@ -101,6 +108,13 @@ export class RelayHub {
           v.synced = true;
           v.lagging = false;
           this.sendJson(v.ws, { type: 'video_start', mime: this.mime, epoch: this.epoch });
+        }
+      } else if (msg.type === 'audio_meta') {
+        // Host announces the PCM format (sample rate). Pass it to frames viewers
+        // so they can set up playback before the first audio chunk arrives.
+        this.audioRate = Number(msg.rate) || 0;
+        for (const v of this.viewers.values()) {
+          if (v.mode === 'frames') this.sendJson(v.ws, { type: 'audio_meta', rate: this.audioRate });
         }
       } else if (msg.type === 'live') {
         this.live = true;
@@ -123,7 +137,18 @@ export class RelayHub {
     this.videoCache = [];
     this.videoCacheBytes = 0;
     this.lastFrame = null;
+    this.audioRate = 0;
     for (const v of this.viewers.values()) this.sendJson(v.ws, { type: 'stopped' });
+  }
+
+  // Send a tagged binary message to a frames-mode viewer: 1-byte type + payload.
+  // (Video-mode viewers get raw WebM with no tag, so this is frames-only.)
+  sendTagged(v, tag, payload) {
+    if (v.ws.readyState !== WebSocket.OPEN) return;
+    const out = Buffer.allocUnsafe(payload.length + 1);
+    out[0] = tag;
+    payload.copy(out, 1);
+    this.sendBinary(v, out);
   }
 
   onVideoChunk(chunk) {
@@ -158,7 +183,22 @@ export class RelayHub {
         v.dropped += 1;
         continue;
       }
-      this.sendBinary(v, this.lastFrame);
+      this.sendTagged(v, MSG_FRAME, this.lastFrame);
+    }
+  }
+
+  // PCM audio for frames-mode viewers (iPhone). Like JPEG frames, audio chunks
+  // are time-sensitive: if a viewer is backed up, skip this chunk rather than
+  // queue it, so sound stays close to live instead of drifting later and later.
+  onAudio(pcm) {
+    const buf = Buffer.from(pcm);
+    for (const v of this.viewers.values()) {
+      if (v.mode !== 'frames') continue;
+      if (v.ws.bufferedAmount > AUDIO_BACKLOG_LIMIT) {
+        v.dropped += 1;
+        continue;
+      }
+      this.sendTagged(v, MSG_AUDIO, buf);
     }
   }
 
@@ -226,8 +266,11 @@ export class RelayHub {
       } else if (this.live) {
         this.scheduleRestart();
       }
-    } else if (this.lastFrame) {
-      this.sendBinary(v, this.lastFrame);
+    } else {
+      // Frames viewer: tell it the audio format (if any) so it can start playback,
+      // then give it the most recent picture right away.
+      if (this.audioRate) this.sendJson(ws, { type: 'audio_meta', rate: this.audioRate });
+      if (this.lastFrame) this.sendTagged(v, MSG_FRAME, this.lastFrame);
     }
     if (!this.live) this.sendJson(ws, { type: 'stopped' });
     this.sendDemand(false);
