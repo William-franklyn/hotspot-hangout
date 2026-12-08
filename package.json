@@ -10,7 +10,7 @@
     "probe": "node tools/probe.js",
     "test": "node tools/selftest.js"
   },
-  "author": "William Frank Mahunda and Mike Maeda",
+  "author": "William Mahunda and Mike Maeda",
   "license": "MIT",
   "engines": {
     "node": ">=18"
