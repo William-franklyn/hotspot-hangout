@@ -8,7 +8,7 @@ It was built as a computer networking class project, so every networking piece (
 
 > **Tested:** working fully offline on a phone hotspot with mobile data off, with several people watching at the same time.
 
-**Landing page:** see [`site/`](site/) · **Built by** William Mahunda and Mike Maeda · **License:** MIT
+**Landing page:** see [`site/`](site/) · **Slides:** [`docs/Hotspot-Hangout.pptx`](docs/Hotspot-Hangout.pptx) · **Built by** William Mahunda and Mike Maeda · **License:** MIT
 
 ---
 
