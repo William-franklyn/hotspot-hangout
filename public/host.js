@@ -242,7 +242,7 @@ async function applySenderSettings(pc) {
     if (!params.encodings || !params.encodings.length) params.encodings = [{}];
     params.encodings[0].maxBitrate = Number($('bitrate').value);
     params.encodings[0].maxFramerate = 30;
-    // Movie: keep it smooth and let it get a bit blurry. Slides: keep text
+    // Real-time video: keep it smooth and let it get a bit blurry. Slides: keep text
     // sharp and let the frame rate drop.
     params.degradationPreference = motion ? 'maintain-framerate' : 'maintain-resolution';
     try {

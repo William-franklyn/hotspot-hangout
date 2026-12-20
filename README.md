@@ -202,7 +202,7 @@ sequenceDiagram
 - **No internet needed:** normal video calls ask a STUN server on the internet to discover a public address. Here everyone is on the same LAN, so the browsers use their local addresses and the app passes `iceServers: []`.
 - **Hidden local IPs:** Chrome hides local addresses behind random `xxxx.local` names (mDNS) for privacy. Those names can't be looked up through a re-shared hotspot (NAT). The viewer already knows the host's real IP (it loaded the page from it), and the server tells the host each viewer's IP, so both sides swap the real IP in.
 - **UDP, not TCP:** a lost video packet is **skipped, never resent**, and the encoder lowers quality on a weak link instead of freezing. This is the "newest data wins" idea from frames mode, done properly.
-- **Content setting:** the host chooses **Movie / video (smooth)** or **Slides / text (sharp)**. This sets the screen track's `contentHint` and the sender's `degradationPreference`. A shared screen defaults to "detail", which keeps text sharp by dropping frames, and that's why movies used to look choppy. **Movie** keeps the frame rate and lets the picture get a little softer instead.
+- **Content setting:** the host chooses **Real-time video (smooth)** or **Slides / text (sharp)**. This sets the screen track's `contentHint` and the sender's `degradationPreference`. A shared screen defaults to "detail", which keeps text sharp by dropping frames, and that's why movies used to look choppy. **Real-time video** keeps the frame rate and lets the picture get a little softer instead.
 - **The cost:** WebRTC is peer to peer, so the laptop encodes one separate copy for **every** WebRTC viewer. That's why only the first `--max-rtc` viewers (6 by default) get it. Anyone after that is told `rtc_full` and joins a relay mode, where the laptop encodes once for everybody. If WebRTC can't connect within 10 seconds (for example UDP is blocked), the viewer falls back by itself.
 - **Next step for a full class:** an **SFU** (Selective Forwarding Unit) such as LiveKit would let the laptop encode once and have the SFU copy the WebRTC stream to every student. That's the planned upgrade.
 
@@ -683,7 +683,7 @@ It was also tested by hand in Chrome (1080p video playback and JPEG mode) and on
 | Black screen on macOS | No screen recording permission | System Settings → Privacy & Security → Screen Recording |
 | Viewer says "Tap the screen to start playback" | Mobile browsers block autoplay | Tap once |
 | Video freezes for one viewer | Viewer is **lagging** (weak signal) | Move closer, lower the bitrate, or use `?mode=frames` |
-| Movie still looks choppy | Content set to **Slides / text**, or the viewer is in a relay mode | Set Content to **Movie / video**; check the viewer's Mode says WebRTC |
+| Movie still looks choppy | Content set to **Slides / text**, or the viewer is in a relay mode | Set Content to **Real-time video**; check the viewer's Mode says WebRTC |
 | Viewer says "WebRTC timed out, switching to video mode" | UDP blocked by a firewall, or the browser hid its address | Allow the browser through the firewall (see Ports and firewall). The relay still works. |
 | Viewer's **Talk** button asks to open a secure link | Mics only work on HTTPS pages | Tap OK, accept the "not private" warning once, rejoin |
 | Viewer has no **Talk** button | Talk setting is **Nobody**, hand not approved yet, or the viewer is in a relay mode | Change the setting or click **Let talk**; the viewer's Mode must say WebRTC |
