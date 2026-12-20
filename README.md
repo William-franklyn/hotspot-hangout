@@ -4,6 +4,15 @@
 
 The presenter runs Hotspot Hangout on their laptop. Everyone else joins the same Wi-Fi or hotspot, scans a QR code, and watches the screen live in their browser. A built-in **Network Inspector** shows what the network is doing while it happens: delay, speed, lost data, and how each device is connected.
 
+It isn't one-way. Viewers can **type questions**, **raise a hand** and, if the presenter allows it, **talk** with their phone's mic. The presenter decides at the start who may talk: nobody, only people they approve, or everyone.
+
+**Highlights**
+
+- **Smooth video, even movies.** The first few viewers get the screen straight from the presenter's browser over **WebRTC** (real video compression over UDP). Everyone else gets it through the server's relay. Viewers fall back automatically if WebRTC can't connect.
+- **Fully offline.** No internet, no STUN servers, no cloud. Just a laptop and Wi-Fi.
+- **Questions, raised hands and talking back**, controlled by the presenter and enforced by the server.
+- **A live Network Inspector** for teaching: RTT, jitter, throughput, TCP backlog, NAT detection, and WebRTC's own UDP stats.
+
 It was built as a computer networking class project, so every networking piece (HTTP server, WebSocket relay, UDP discovery, subnet math) is written by hand instead of hidden inside a framework.
 
 > **Tested:** working fully offline on a phone hotspot with mobile data off, with several people watching at the same time.
@@ -63,9 +72,11 @@ npm start          # from here on, works offline
 Then:
 
 1. On the **same laptop**, open **http://localhost:8080/host** in Chrome, Edge or Firefox.
-2. Tick **Screen audio** and/or **Microphone** if you want sound, then click **Share screen** and choose a screen, window or tab. To include sound, turn on **Share tab audio** / **Share system audio** in the browser's picker. The badge turns **LIVE**.
-3. Viewers connect to the same Wi-Fi/hotspot and **scan the QR code** (or type the Viewer URL shown in the terminal).
-4. They type a name and tap **Join stream**.
+2. Set **Content**: **Real-time video** (movies, YouTube, live demos) keeps motion smooth; **Slides / text** (presentations, documents, code) keeps text sharp.
+3. Tick **Screen audio** and/or **Microphone** if you want sound, then click **Share screen** and choose a screen, window or tab. To include sound, turn on **Share tab audio** / **Share system audio** in the browser's picker. The badge turns **LIVE**.
+4. Choose who may talk in **Questions and talking** (it starts at **Nobody**).
+5. Viewers connect to the same Wi-Fi/hotspot and **scan the QR code** (or type the Viewer URL shown in the terminal).
+6. They type a name and tap **Join stream**. To talk, a viewer taps **Talk**; the first time, their browser opens the secure link (`https://<laptop IP>:8443`) and shows a one-time "not private" warning to accept.
 
 > Why `localhost`? Browsers only allow screen capture on `localhost` or HTTPS sites. Viewers use the laptop's IP; only the presenter uses `localhost`.
 
@@ -683,7 +694,7 @@ It was also tested by hand in Chrome (1080p video playback and JPEG mode) and on
 | Black screen on macOS | No screen recording permission | System Settings → Privacy & Security → Screen Recording |
 | Viewer says "Tap the screen to start playback" | Mobile browsers block autoplay | Tap once |
 | Video freezes for one viewer | Viewer is **lagging** (weak signal) | Move closer, lower the bitrate, or use `?mode=frames` |
-| Movie still looks choppy | Content set to **Slides / text**, or the viewer is in a relay mode | Set Content to **Real-time video**; check the viewer's Mode says WebRTC |
+| Video still looks choppy | Content set to **Slides / text**, or the viewer is in a relay mode | Set Content to **Real-time video**; check the viewer's Mode says WebRTC |
 | Viewer says "WebRTC timed out, switching to video mode" | UDP blocked by a firewall, or the browser hid its address | Allow the browser through the firewall (see Ports and firewall). The relay still works. |
 | Viewer's **Talk** button asks to open a secure link | Mics only work on HTTPS pages | Tap OK, accept the "not private" warning once, rejoin |
 | Viewer has no **Talk** button | Talk setting is **Nobody**, hand not approved yet, or the viewer is in a relay mode | Change the setting or click **Let talk**; the viewer's Mode must say WebRTC |
