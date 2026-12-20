@@ -39,6 +39,25 @@ export function cleanIp(addr = '') {
   return addr.startsWith('::ffff:') ? addr.slice(7) : addr;
 }
 
+// In online mode, internet visitors arrive through the Cloudflare tunnel, which
+// connects to us FROM this laptop (127.0.0.1). So "came from localhost" is no
+// longer proof that it's the presenter. Cloudflare always adds the visitor's
+// real address in a cf-connecting-ip header, so its presence means "remote".
+export function viaTunnel(req) {
+  return Boolean(req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for']);
+}
+
+// True only for the presenter on this machine, never for a tunnel visitor.
+export function isHostRequest(req) {
+  return isLoopback(req.socket.remoteAddress) && !viaTunnel(req);
+}
+
+// The visitor's real IP: Cloudflare's header for tunnel visitors, else the socket.
+export function clientIp(req) {
+  const cf = req.headers['cf-connecting-ip'];
+  return cf ? String(cf).trim() : cleanIp(req.socket.remoteAddress);
+}
+
 export class RelayHub {
   constructor(httpServer, { getPin, getIface, maxRtc = 6 }) {
     this.getPin = getPin;
@@ -87,7 +106,7 @@ export class RelayHub {
     if (url.pathname !== '/ws') return reject(404, 'Not Found');
 
     const role = url.searchParams.get('role');
-    if (role === 'host' && !isLoopback(req.socket.remoteAddress)) return reject(403, 'Forbidden');
+    if (role === 'host' && !isHostRequest(req)) return reject(403, 'Forbidden');
     if (role === 'viewer') {
       const pin = this.getPin();
       if (pin && url.searchParams.get('pin') !== pin) return reject(401, 'Unauthorized');
@@ -310,7 +329,7 @@ export class RelayHub {
   // ---------------- viewers ----------------
   attachViewer(ws, req, params) {
     const id = crypto.randomBytes(3).toString('hex');
-    const ip = cleanIp(req.socket.remoteAddress);
+    const ip = clientIp(req);
     const v = {
       id,
       ws,

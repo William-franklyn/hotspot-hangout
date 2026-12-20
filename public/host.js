@@ -158,6 +158,7 @@ function onDemand(msg) {
 //
 // No STUN or TURN servers: everyone is on the same local network, so the
 // browsers can reach each other by their LAN addresses. This keeps it offline.
+// Online mode adds public STUN servers here (filled in from /api/host/state).
 const RTC_CONFIG = { iceServers: [] };
 
 // Chrome hides local IPs in ICE candidates behind random "xxxx.local" names
@@ -543,6 +544,10 @@ async function refreshState() {
   $('title').textContent = s.title;
   $('qr').innerHTML = s.qrSvg;
   $('viewerUrl').textContent = s.viewerUrl;
+  RTC_CONFIG.iceServers = s.iceServers || [];
+  $('onlineLine').textContent = s.online
+    ? (s.publicUrl ? 'Online mode: anyone with this link and the PIN can join' : 'Online mode: waiting for the public link...')
+    : '';
   $('secureUrl').textContent = s.secureUrl ? `To talk: ${s.secureUrl}` : 'Talking is off (no HTTPS)';
   $('pinLine').textContent = s.pin ? `PIN: ${s.pin}` : 'No PIN required';
   if (document.activeElement !== $('titleIn')) $('titleIn').value = s.title;

@@ -168,6 +168,23 @@ try {
   });
   check(secure.status === 200 && secure.body.title === 'Selftest' && secure.body.securePort === 18443, `HTTPS server answers with a self-signed cert (${secure.tls || secure.error})`);
 
+  // ---- online mode safety: tunnel visitors are never the host ----
+  // Cloudflare's tunnel connects from 127.0.0.1 but adds cf-connecting-ip.
+  const viaCf = { headers: { 'cf-connecting-ip': '203.0.113.7' } };
+  check((await fetch(`${base}/host`, viaCf)).status === 403, 'tunnel visitor (cf-connecting-ip) blocked from /host');
+  check((await fetch(`${base}/api/host/state`, viaCf)).status === 403, 'tunnel visitor blocked from host API');
+  const cfWho = await (await fetch(`${base}/api/whoami`, viaCf)).json();
+  check(cfWho.yourIp === '203.0.113.7', 'tunnel visitor seen by their real IP');
+  const fakeHost = new WebSocket(`ws://127.0.0.1:${PORT}/ws?role=host`, { headers: { 'cf-connecting-ip': '203.0.113.7' } });
+  const fakeHostResult = await new Promise((r) => {
+    fakeHost.on('unexpected-response', (_req, res) => r(res.statusCode));
+    fakeHost.on('open', () => r('open'));
+    fakeHost.on('error', () => r('error'));
+  });
+  check(fakeHostResult === 403, 'tunnel visitor cannot connect as host over WebSocket');
+  const offlineInfo = await (await fetch(`${base}/api/info`)).json();
+  check(Array.isArray(offlineInfo.iceServers) && offlineInfo.iceServers.length === 0, 'offline mode uses no STUN servers');
+
   // ---- PIN ----
   await fetch(`${base}/api/host/settings`, { method: 'POST', body: JSON.stringify({ pin: '4321' }) });
   const bad = new WebSocket(`ws://127.0.0.1:${PORT}/ws?role=viewer&pin=0000`);

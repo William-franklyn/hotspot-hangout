@@ -42,6 +42,7 @@ async function loadInfo() {
     $('title').textContent = info.title;
     $('status').textContent = info.live ? `Live now, ${info.viewers} watching` : 'Waiting for the host to start sharing';
     $('pinWrap').style.display = info.pinRequired ? 'block' : 'none';
+    RTC_CONFIG.iceServers = info.iceServers || []; // STUN servers in online mode
   } catch {
     $('status').textContent = 'Cannot reach the server. Are you on the same Wi-Fi/hotspot?';
   }
@@ -228,6 +229,10 @@ const RTC_CONNECT_TIMEOUT_MS = 10000;
 // host's real IP: it's the address we loaded this page from.
 function fixLocalCandidate(cand) {
   if (!cand) return cand;
+  // Only when we reached the laptop by its IP (local Wi-Fi). Through the public
+  // link, location.hostname is a name like x.trycloudflare.com, not an address,
+  // and STUN finds the public address instead.
+  if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(location.hostname)) return cand;
   return cand.replace(/(candidate:\S+ \d+ \S+ \d+ )(\S+\.local)( )/i, `$1${location.hostname}$3`);
 }
 

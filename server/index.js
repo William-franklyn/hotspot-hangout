@@ -9,9 +9,11 @@ import { RelayHub } from './relay.js';
 import { Discovery, DISCOVERY_PORT, ECHO_PORT } from './discovery.js';
 import { pickInterface, listInterfaces } from './net-utils.js';
 import { getCertificate } from './tls.js';
+import { startTunnel, INSTALL_HELP } from './tunnel.js';
+import crypto from 'node:crypto';
 
 function parseArgs(argv) {
-  const args = { port: 8080, ip: '', pin: '', title: 'Hotspot Hangout Live', udp: true, maxRtc: 6, httpsPort: 8443 };
+  const args = { port: 8080, ip: '', pin: '', title: 'Hotspot Hangout Live', udp: true, maxRtc: 6, httpsPort: 8443, online: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--port') args.port = Number(argv[++i]);
@@ -21,9 +23,10 @@ function parseArgs(argv) {
     else if (a === '--no-udp') args.udp = false;
     else if (a === '--https-port') args.httpsPort = Number(argv[++i]);
     else if (a === '--no-https') args.httpsPort = 0;
+    else if (a === '--online') args.online = true;
     else if (a === '--max-rtc') args.maxRtc = Math.max(0, Number(argv[++i]) || 0);
     else if (a === '--help' || a === '-h') {
-      console.log(`Usage: npm start -- [--port 8080] [--ip 10.42.0.1] [--pin 1234] [--title "Net Lab"] [--no-udp] [--max-rtc 6] [--https-port 8443 | --no-https]`);
+      console.log(`Usage: npm start -- [--port 8080] [--ip 10.42.0.1] [--pin 1234] [--title "Net Lab"] [--no-udp] [--max-rtc 6] [--https-port 8443 | --no-https] [--online]`);
       process.exit(0);
     }
   }
@@ -39,10 +42,30 @@ const state = {
   pin: /^\d{4,8}$/.test(args.pin) ? args.pin : '',
   iface: pickInterface(args.ip),
   httpsPort: 0, // set below once the HTTPS server is listening
+  online: args.online,
+  publicUrl: '', // set once the Cloudflare tunnel is up
+  iceServers: [],
   relay: null,
   discovery: null,
 };
 
+// Online mode: viewers on other networks sit behind their own routers (NAT),
+// so WebRTC asks a free public STUN server "what is my public address?".
+// Optional TURN relay for very strict networks, if you set these variables.
+if (args.online) {
+  state.iceServers = [{ urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'] }];
+  if (process.env.TURN_URL) {
+    state.iceServers.push({
+      urls: process.env.TURN_URL,
+      username: process.env.TURN_USERNAME || '',
+      credential: process.env.TURN_CREDENTIAL || '',
+    });
+  }
+  // A public link can travel (WhatsApp groups...), so online mode always has a PIN.
+  if (!state.pin) state.pin = String(crypto.randomInt(100000, 1000000));
+}
+
+let tunnel = null;
 const server = createHttpServer(state);
 state.relay = new RelayHub(server, {
   getPin: () => state.pin,
@@ -103,6 +126,23 @@ server.listen(state.port, '0.0.0.0', async () => {
   if (others.length) console.log(`  Other IPs      : ${others.map((x) => `${x.ip} (${x.name})`).join(', ')}`);
   console.log('');
   console.log(await QRCode.toString(viewerUrl, { type: 'terminal', small: true }));
+
+  if (args.online) {
+    console.log('  Online mode: asking Cloudflare for a free public link...');
+    tunnel = startTunnel(state.port, {
+      onUrl: async (url) => {
+        state.publicUrl = url;
+        console.log(`\n  Public link    : ${url}   (works from anywhere, new every start)`);
+        console.log(`  Room PIN       : ${state.pin}   (share it only with your people)\n`);
+        console.log(await QRCode.toString(url, { type: 'terminal', small: true }));
+      },
+      onExit: (err) => {
+        state.publicUrl = '';
+        if (err && err.code === 'ENOENT') console.log(INSTALL_HELP);
+        else if (err) console.log(`  Public link stopped: ${err.message}. Local Wi-Fi still works.`);
+      },
+    });
+  }
 });
 
 server.on('error', (e) => {
@@ -116,6 +156,7 @@ function shutdown() {
   state.relay.close();
   state.discovery?.close();
   secureServer?.close();
+  tunnel?.kill();
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 1000).unref();
 }

@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import QRCode from 'qrcode';
-import { isLoopback, cleanIp } from './relay.js';
+import { isHostRequest, clientIp } from './relay.js';
 import { listInterfaces, sameSubnet } from './net-utils.js';
 
 const PUBLIC_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
@@ -63,8 +63,8 @@ function readBody(req) {
 export function createHttpServer(state, tls = null) {
   const handler = async (req, res) => {
     const started = Date.now();
-    const ip = cleanIp(req.socket.remoteAddress);
-    const local = isLoopback(req.socket.remoteAddress);
+    const ip = clientIp(req);
+    const local = isHostRequest(req); // the presenter on this laptop, never a tunnel visitor
     res.on('finish', () => {
       if (req.url.startsWith('/api/host/state')) return; // polled often, keep the log readable
       console.log(`[http] ${ip}:${req.socket.remotePort} ${req.method} ${req.url} -> ${res.statusCode} (${Date.now() - started} ms)`);
@@ -84,6 +84,8 @@ export function createHttpServer(state, tls = null) {
         viewers: state.relay.viewers.size,
         // The viewer page offers this link when someone needs their mic.
         securePort: state.httpsPort || null,
+        // STUN servers for WebRTC (online mode only; offline this is empty).
+        iceServers: state.iceServers,
       });
     }
 
@@ -110,9 +112,12 @@ export function createHttpServer(state, tls = null) {
       if (req.method === 'GET' && p === '/host') return sendFile(res, 'host.html');
 
       if (req.method === 'GET' && p === '/api/host/state') {
-        const viewerUrl = `http://${state.iface.ip}:${state.port}`;
+        const viewerUrl = state.publicUrl || `http://${state.iface.ip}:${state.port}`;
         return sendJson(res, 200, {
           secureUrl: state.httpsPort ? `https://${state.iface.ip}:${state.httpsPort}` : null,
+          publicUrl: state.publicUrl || null,
+          online: state.online,
+          iceServers: state.iceServers,
           title: state.title,
           pin: state.pin,
           port: state.port,

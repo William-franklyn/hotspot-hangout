@@ -91,7 +91,36 @@ npm start -- --no-udp               # turn off discovery and echo
 npm start -- --max-rtc 6            # how many viewers get direct WebRTC video (default 6, 0 = off)
 npm start -- --https-port 8443      # port for the secure link viewers use to talk (default 8443)
 npm start -- --no-https             # no secure link: viewers can type questions but not talk
+npm start -- --online               # ALSO share a free public link so people anywhere can join (see below)
 ```
+
+### Online mode (free): let people join from anywhere
+
+By default everything stays on your local Wi-Fi. With `--online`, Hotspot Hangout also gets a **public `https://` link** so people on the internet can watch, ask and talk, while people in the room keep using the local link.
+
+1. Install Cloudflare's free `cloudflared` program once (no account needed):
+   - Windows: `winget install --id Cloudflare.cloudflared`
+   - macOS: `brew install cloudflared`
+2. Run `npm start -- --online`. After a few seconds the terminal prints a link like `https://some-words.trycloudflare.com`, a QR code, and a **room PIN**. The host dashboard shows the public link and QR too.
+3. Share the link **and** the PIN with your people only.
+
+How it works and what it costs:
+
+| Piece | What it does | Cost |
+| :--- | :--- | :--- |
+| Cloudflare quick tunnel | `cloudflared` opens an outgoing connection to Cloudflare, which forwards the public link to your laptop. No router or port-forwarding changes. | Free, no account |
+| STUN servers (Cloudflare and Google) | Tell each browser its public address, so WebRTC video can go straight from your laptop to a viewer on another network | Free |
+| Fallback | If a strict network blocks direct WebRTC, the viewer switches to the video relay, which travels through the tunnel | Free |
+| TURN relay (optional) | Only for very strict networks. Set `TURN_URL`, `TURN_USERNAME`, `TURN_CREDENTIAL` before starting to use one | Often has a free tier; not needed for most viewers |
+
+Safety rules built in:
+
+- **The link changes every time** you start, and stops working when you stop.
+- **Online mode always has a PIN.** If you didn't set one, it makes a random 6-digit PIN and prints it.
+- **Visitors from the internet can never reach the host controls.** The tunnel connects to your laptop from `localhost`, so the server checks Cloudflare's `cf-connecting-ip` header: any request carrying it is treated as a remote viewer, never the presenter.
+- The public link is already HTTPS, so remote viewers can use their mic without the "not private" warning.
+
+The limit is **your laptop's upload speed**: a few remote viewers is fine; a whole class over home internet is a stretch.
 
 ### Desktop app (for non-technical users)
 
@@ -643,6 +672,7 @@ hotspot-hangout/
 │   ├── relay.js          WebSocket hub: fan-out, WebRTC signaling, late joiners, backpressure, RTT/jitter stats
 │   ├── discovery.js      UDP broadcast beacons, discovery replies, echo service
 │   ├── tls.js            self-signed certificate for the secure (talking) link
+│   ├── tunnel.js         online mode: free Cloudflare quick tunnel for a public link
 │   └── net-utils.js      interface detection and subnet math
 ├── public/
 │   ├── host.html, host.js       presenter dashboard: capture, WebRTC peers, encoding, Network Inspector
@@ -666,7 +696,7 @@ hotspot-hangout/
 npm test
 ```
 
-The self-test starts a real server and checks 35 things, including:
+The self-test starts a real server and checks 40 things, including:
 
 - HTTP routes, `404` for unknown paths, and that host pages work from localhost
 - A fake host streaming to a video viewer and a frames viewer, with the 1-byte header stripped correctly
@@ -675,6 +705,7 @@ The self-test starts a real server and checks 35 things, including:
 - RTT being measured and three local viewers grouped as NAT
 - Questions reaching the host, the 2-second flood limit, raised hands, and every talk setting (approve, take away, everyone, nobody)
 - The HTTPS copy of the site answering with its self-signed certificate
+- Online-mode safety: a request that came through the tunnel (`cf-connecting-ip`) is blocked from the host page, the host API and the host WebSocket, and is seen by its real IP
 - A wrong PIN rejected with `HTTP 401` during the WebSocket upgrade
 - The UDP echo service and UDP discovery replies
 
