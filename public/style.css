@@ -55,3 +55,17 @@ dl.kv dd { margin: 0; font-family: ui-monospace, Menlo, monospace; }
   position: fixed; top: 8px; right: 8px; width: min(340px, calc(100% - 16px));
   background: rgba(13,17,23,.92); border: 1px solid var(--line); border-radius: 10px; padding: 12px; display: none;
 }
+
+/* ---------- questions and talking ---------- */
+.questions { list-style: none; margin: 0; padding: 0; max-height: 260px; overflow-y: auto; }
+.questions li { padding: 6px 0; border-bottom: 1px solid var(--line); font-size: 14px; }
+button.link { background: none; border: none; color: var(--blue); padding: 0 4px; font-size: 12px; }
+button.on { background: #238636; border-color: #2ea043; }
+.askbox {
+  position: fixed; left: 8px; right: 8px; bottom: 56px; max-width: 520px; margin: 0 auto;
+  background: rgba(13,17,23,.95); border: 1px solid var(--line); border-radius: 10px; padding: 10px; display: none;
+}
+.askbox textarea {
+  width: 100%; min-height: 70px; font: inherit; color: var(--text); background: #0d1117;
+  border: 1px solid var(--line); border-radius: 6px; padding: 8px; resize: vertical;
+}

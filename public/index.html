@@ -23,10 +23,23 @@
     <div class="hud">
       <span id="hudStatus" class="status">Connecting...</span>
       <span class="row">
+        <button id="askBtn">Ask</button>
+        <button id="handBtn">Raise hand</button>
+        <button id="talkBtn" style="display: none">Talk</button>
         <button id="soundBtn" style="display: none">Sound: on</button>
         <button id="netBtn">Network</button>
         <button id="fsBtn">Fullscreen</button>
       </span>
+    </div>
+    <div id="askbox" class="askbox">
+      <textarea id="askIn" maxlength="300" placeholder="Type your question for the presenter"></textarea>
+      <div class="row" style="justify-content: space-between; margin-top: 6px">
+        <span id="askStatus" class="muted" style="font-size: 13px"></span>
+        <span class="row">
+          <button id="askCancel">Close</button>
+          <button id="askSend" class="primary">Send</button>
+        </span>
+      </div>
     </div>
     <div id="netpanel" class="netpanel">
       <h2>Your connection</h2>

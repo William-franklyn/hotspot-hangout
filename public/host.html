@@ -43,16 +43,32 @@
       </section>
 
       <section class="panel">
+        <div class="row" style="justify-content: space-between">
+          <h2 style="margin: 0">Questions and talking</h2>
+          <label class="muted">Viewers can talk
+            <select id="talkMode">
+              <option value="off" selected>Nobody (watch and type only)</option>
+              <option value="hand">If I approve (raise hand)</option>
+              <option value="all">Everyone</option>
+            </select>
+          </label>
+        </div>
+        <div id="hands" style="margin: 10px 0"><span class="muted">No hands raised.</span></div>
+        <ul id="questions" class="questions"></ul>
+        <p id="noQuestions" class="muted" style="font-size: 13px; margin: 0">No questions yet. Viewers can type one with the "Ask" button.</p>
+      </section>
+
+      <section class="panel">
         <h2>Network Inspector: connected viewers</h2>
         <div style="overflow-x: auto">
           <table>
             <thead>
               <tr>
                 <th>Name</th><th>Source IP:port</th><th>Mode</th><th>RTT (avg)</th><th>Jitter</th>
-                <th>Throughput</th><th>TCP backlog</th><th>Dropped</th><th>Path</th><th></th>
+                <th>Throughput</th><th>TCP backlog</th><th>Dropped</th><th>Path</th><th>Talk</th><th></th>
               </tr>
             </thead>
-            <tbody id="viewers"><tr><td colspan="10" class="muted">No viewers yet.</td></tr></tbody>
+            <tbody id="viewers"><tr><td colspan="11" class="muted">No viewers yet.</td></tr></tbody>
           </table>
         </div>
         <p class="muted" style="font-size: 12px; margin-bottom: 0">
@@ -71,6 +87,7 @@
         <div id="qr" class="qr"></div>
         <div id="viewerUrl" class="big-url mono"></div>
         <div id="pinLine" class="muted" style="text-align: center"></div>
+        <div id="secureUrl" class="muted mono" style="text-align: center; font-size: 12px; margin-top: 6px"></div>
       </section>
 
       <section class="panel">

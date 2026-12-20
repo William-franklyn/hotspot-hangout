@@ -78,6 +78,8 @@ npm start -- --pin 4821             # viewers must enter this PIN
 npm start -- --title "Net Lab 3"    # title shown to viewers
 npm start -- --no-udp               # turn off discovery and echo
 npm start -- --max-rtc 6            # how many viewers get direct WebRTC video (default 6, 0 = off)
+npm start -- --https-port 8443      # port for the secure link viewers use to talk (default 8443)
+npm start -- --no-https             # no secure link: viewers can type questions but not talk
 ```
 
 ### Desktop app (for non-technical users)
@@ -258,6 +260,32 @@ flowchart LR
 - **One socket, two kinds of data:** a frames viewer now receives both pictures and sound on the same connection, so each binary message starts with a 1-byte tag (`0x02` = JPEG, `0x03` = audio) to tell them apart.
 - **Autoplay rules:** browsers only play sound after the user taps something. Tapping **Join stream** counts, and on iPhone it also unlocks the Web Audio engine. If a browser still blocks it, the viewer taps the **Sound** button once.
 - The viewer's **Network** panel shows whether sound is arriving and in which form.
+
+### Questions and talking back
+
+Viewers aren't stuck just watching. Every viewer has three buttons:
+
+| Button | What it does | Travels over |
+| :--- | :--- | :--- |
+| **Ask** | Types a question that pops up in the presenter's **Questions and talking** panel | WebSocket (works in every mode) |
+| **Raise hand** | Puts the viewer's name in the presenter's "hands" list | WebSocket |
+| **Talk** | Turns on the viewer's mic so the presenter hears them | WebRTC, back over the same connection as the video |
+
+**The presenter decides who may talk**, with the **Viewers can talk** setting at the top of that panel. It starts at **Nobody**:
+
+| Setting | Meaning |
+| :--- | :--- |
+| **Nobody** (default) | Watch and type questions only |
+| **If I approve** | A viewer raises a hand, the presenter clicks **Let talk** next to their name, and the Talk button appears for them. **Stop** takes it away again. |
+| **Everyone** | Every WebRTC viewer gets a Talk button |
+
+How it works under the hood:
+
+- **The server is the referee.** It decides who may talk and tells each viewer (`talk` message). The presenter's page also keeps a viewer's audio muted unless the server allows it, so a modified viewer page can't force its way onto the speakers.
+- **No new handshake to start talking.** When the viewer answers the WebRTC offer, it already marks the audio channel as two-way, with no mic plugged in. Pressing **Talk** just plugs the mic in (`replaceTrack`), so there's no second offer/answer round.
+- **Why talking needs the secure link:** browsers only allow the microphone on **HTTPS** pages (or `localhost`). Viewers normally open plain `http://`, which is fine for watching and typing. When a viewer presses **Talk** on the plain link, the page offers to switch to `https://<laptop IP>:8443`. There's no internet, so no real certificate authority can sign a certificate for a local IP. The laptop makes its own **self-signed** certificate (`server/tls.js`), and the browser shows a "not private" warning **once**: tap **Advanced** / **Show details**, then continue. The link is still encrypted (TLS); the warning only means nobody outside vouched for it.
+- **Flood limit:** one question per viewer every 2 seconds, up to 300 characters.
+- Viewers in the relay modes (video or frames) can ask and raise a hand, but can't talk, because there's no WebRTC connection to carry their voice.
 
 **Late joiners:** the server keeps the current video "epoch" (the WebM header plus recent chunks, up to 4 MB). A new viewer gets that replay and jumps straight to the live edge, so nobody else's video has to restart.
 
@@ -504,13 +532,14 @@ flowchart TD
 | Port | Protocol | Used for | Required? |
 | :--- | :--- | :--- | :--- |
 | **8080** | TCP | Pages, API, WebSocket video relay | Yes |
+| **8443** | TCP | Secure (HTTPS + wss) copy of the site, for viewers who talk | Only for talking |
 | **41234** | UDP | Discovery beacons and queries | Only for `npm run discover` |
 | **41235** | UDP | Echo service | Only for `npm run probe` |
 
 **Windows:** when you join a new hotspot, Windows often labels it a **Public** network and blocks incoming connections. Set it to **Private** (Settings → Network & internet → Wi-Fi → your network → Network profile type → Private), or add rules in PowerShell as administrator:
 
 ```powershell
-New-NetFirewallRule -DisplayName "Hotspot Hangout TCP" -Direction Inbound -Protocol TCP -LocalPort 8080 -Action Allow
+New-NetFirewallRule -DisplayName "Hotspot Hangout TCP" -Direction Inbound -Protocol TCP -LocalPort 8080,8443 -Action Allow
 New-NetFirewallRule -DisplayName "Hotspot Hangout UDP" -Direction Inbound -Protocol UDP -LocalPort 41234-41235 -Action Allow
 ```
 
@@ -518,6 +547,7 @@ New-NetFirewallRule -DisplayName "Hotspot Hangout UDP" -Direction Inbound -Proto
 
 ```bash
 sudo ufw allow 8080/tcp
+sudo ufw allow 8443/tcp
 sudo ufw allow 41234:41235/udp
 ```
 
@@ -563,6 +593,14 @@ Server → frames viewer: because a frames viewer gets both pictures and sound o
 | viewer → server | `signal` | Answer or ICE candidate for the host |
 | server → viewer | `signal` | Host's offer or ICE candidate |
 | server → viewer | `rtc_full` | WebRTC limit reached (`max`); the viewer reconnects in a relay mode |
+| viewer → server | `question` | Typed question `text` |
+| server → host | `question` | `from`, `name`, `text`, `at` (time) |
+| server → viewer | `question_ack` | `ok`, or a `reason` such as "Too fast" |
+| viewer → server | `hand` | `up: true/false` |
+| viewer → server | `talking` | `on: true/false`, the viewer's mic state |
+| host → server | `talk_mode` | `off`, `hand` or `all` (server echoes it back to the host) |
+| host → server | `allow_talk` | `id`, `allow: true/false` (for `hand` mode) |
+| server → viewer | `talk` | `allowed`, `mode`, `hand`: what this viewer may do right now |
 | server → host | `stats` | Network Inspector rows, every second |
 | server → viewer | `hello` | Your IP and port as the server sees them |
 | server → viewer | `video_start` | Reset the player; `catchUp: true` means jump to live edge |
@@ -593,6 +631,7 @@ hotspot-hangout/
 │   ├── http-server.js    raw node:http server, routes, request log
 │   ├── relay.js          WebSocket hub: fan-out, WebRTC signaling, late joiners, backpressure, RTT/jitter stats
 │   ├── discovery.js      UDP broadcast beacons, discovery replies, echo service
+│   ├── tls.js            self-signed certificate for the secure (talking) link
 │   └── net-utils.js      interface detection and subnet math
 ├── public/
 │   ├── host.html, host.js       presenter dashboard: capture, WebRTC peers, encoding, Network Inspector
@@ -604,7 +643,7 @@ hotspot-hangout/
 │   └── selftest.js       automated end-to-end checks
 ├── site/
 │   └── index.html        landing page (static, deploy on Vercel with Root Directory = site)
-├── package.json          only two dependencies: ws, qrcode
+├── package.json          three dependencies: ws, qrcode, selfsigned
 └── LICENSE
 ```
 
@@ -616,17 +655,19 @@ hotspot-hangout/
 npm test
 ```
 
-The self-test starts a real server and checks 26 things, including:
+The self-test starts a real server and checks 35 things, including:
 
 - HTTP routes, `404` for unknown paths, and that host pages work from localhost
 - A fake host streaming to a video viewer and a frames viewer, with the 1-byte header stripped correctly
 - A late joiner receiving the cached video epoch
 - WebRTC signaling: the host is told about rtc viewers, offers and answers are forwarded with the viewer's id and IP, rtc viewers get no relay media, and a viewer past `--max-rtc` is told `rtc_full`
 - RTT being measured and three local viewers grouped as NAT
+- Questions reaching the host, the 2-second flood limit, raised hands, and every talk setting (approve, take away, everyone, nobody)
+- The HTTPS copy of the site answering with its self-signed certificate
 - A wrong PIN rejected with `HTTP 401` during the WebSocket upgrade
 - The UDP echo service and UDP discovery replies
 
-It was also tested by hand in Chrome (1080p video playback and JPEG mode) and on real phones over an offline phone hotspot with several viewers. WebRTC mode was tested with two Chrome instances on one LAN: the viewer connected directly over UDP with no internet, and fell back to video mode when the WebRTC limit was set to 0.
+It was also tested by hand in Chrome (1080p video playback and JPEG mode) and on real phones over an offline phone hotspot with several viewers. WebRTC mode was tested with two Chrome instances on one LAN: the viewer connected directly over UDP with no internet, and fell back to video mode when the WebRTC limit was set to 0. Talking was tested the same way: a viewer on the secure link asked a question, raised a hand, was approved, and its mic audio arrived at the host over WebRTC; setting **Nobody** removed its Talk button.
 
 ---
 
@@ -644,6 +685,9 @@ It was also tested by hand in Chrome (1080p video playback and JPEG mode) and on
 | Video freezes for one viewer | Viewer is **lagging** (weak signal) | Move closer, lower the bitrate, or use `?mode=frames` |
 | Movie still looks choppy | Content set to **Slides / text**, or the viewer is in a relay mode | Set Content to **Movie / video**; check the viewer's Mode says WebRTC |
 | Viewer says "WebRTC timed out, switching to video mode" | UDP blocked by a firewall, or the browser hid its address | Allow the browser through the firewall (see Ports and firewall). The relay still works. |
+| Viewer's **Talk** button asks to open a secure link | Mics only work on HTTPS pages | Tap OK, accept the "not private" warning once, rejoin |
+| Viewer has no **Talk** button | Talk setting is **Nobody**, hand not approved yet, or the viewer is in a relay mode | Change the setting or click **Let talk**; the viewer's Mode must say WebRTC |
+| Echo or a loud squeal when someone talks | The laptop's speakers feed back into a mic in the same room | Lower the laptop volume, or turn off the presenter's **Microphone** |
 | Laptop fan loud, video stutters for everyone | Too many WebRTC viewers, each encoded separately | Lower `--max-rtc` (for example `npm start -- --max-rtc 3`) |
 | Laggy for everyone | Hotspot overloaded | Lower bitrate to 0.8 Mbps; use 5 GHz if the hotspot supports it |
 | `npm run discover` finds nothing | UDP blocked or different subnet | Allow UDP 41234; check both devices are on the same network |
@@ -661,7 +705,8 @@ It was also tested by hand in Chrome (1080p video playback and JPEG mode) and on
 - One presenter at a time.
 - WebRTC is peer to peer, so each WebRTC viewer costs the laptop one more encode and one more copy of the upload. The `--max-rtc` limit (6 by default) keeps this safe; a whole class needs an SFU such as LiveKit, which is the next planned step.
 - Some browsers, especially Safari, hide or skip their local addresses until a page has camera or mic permission. If they can't connect, they fall back to a relay mode after 10 seconds.
-- Plain HTTP, not HTTPS. Traffic on the local network is not encrypted; use a PIN and a password-protected hotspot.
+- The normal link is plain HTTP, so the page, the relay video and the setup messages are not encrypted; use a PIN and a password-protected hotspot. WebRTC video and voice are always encrypted, and the secure link (port 8443) encrypts everything, at the cost of a one-time certificate warning.
+- Only the presenter hears a viewer who talks; other viewers don't. Sending one viewer's voice to everyone is a planned next step.
 - The landing page in `site/` is just a website. The app itself must run on a laptop on the local network; it can't be hosted online.
 
 **Ideas for next versions**

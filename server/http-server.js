@@ -4,6 +4,7 @@
 // Every request is logged with the client's IP:port (the TCP 4-tuple).
 
 import http from 'node:http';
+import https from 'node:https';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -58,8 +59,9 @@ function readBody(req) {
   });
 }
 
-export function createHttpServer(state) {
-  const server = http.createServer(async (req, res) => {
+// With `tls` ({ key, cert }) this makes an HTTPS server with the same routes.
+export function createHttpServer(state, tls = null) {
+  const handler = async (req, res) => {
     const started = Date.now();
     const ip = cleanIp(req.socket.remoteAddress);
     const local = isLoopback(req.socket.remoteAddress);
@@ -80,6 +82,8 @@ export function createHttpServer(state) {
         pinRequired: Boolean(state.pin),
         live: state.relay.live,
         viewers: state.relay.viewers.size,
+        // The viewer page offers this link when someone needs their mic.
+        securePort: state.httpsPort || null,
       });
     }
 
@@ -108,6 +112,7 @@ export function createHttpServer(state) {
       if (req.method === 'GET' && p === '/api/host/state') {
         const viewerUrl = `http://${state.iface.ip}:${state.port}`;
         return sendJson(res, 200, {
+          secureUrl: state.httpsPort ? `https://${state.iface.ip}:${state.httpsPort}` : null,
           title: state.title,
           pin: state.pin,
           port: state.port,
@@ -143,7 +148,8 @@ export function createHttpServer(state) {
     if (req.method === 'GET' && p === '/host.js' && local) return sendFile(res, 'host.js');
 
     sendJson(res, 404, { error: 'Not found' });
-  });
+  };
+  const server = tls ? https.createServer(tls, handler) : http.createServer(handler);
 
   // Keep-alive: one TCP connection can carry many HTTP requests.
   server.keepAliveTimeout = 5000;

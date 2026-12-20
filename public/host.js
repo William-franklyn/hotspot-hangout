@@ -20,8 +20,10 @@ let frameTimer = null;
 let demand = { video: 0, frames: 0, rtc: 0, rtcPeers: [] };
 let bytesSent = 0;
 
-// One RTCPeerConnection per rtc viewer: id -> { pc, ip, stats, last }
+// One RTCPeerConnection per rtc viewer: id -> { pc, ip, stats, last, audio }
 const peers = new Map();
+// Latest Network Inspector row per viewer id, from the server's stats.
+let viewerRows = new Map();
 
 // ---------------- WebSocket to our own server ----------------
 function connect() {
@@ -35,6 +37,8 @@ function connect() {
     if (msg.type === 'demand') onDemand(msg);
     if (msg.type === 'stats') renderViewers(msg.viewers);
     if (msg.type === 'signal') onSignal(msg);
+    if (msg.type === 'question') addQuestion(msg);
+    if (msg.type === 'talk_mode') $('talkMode').value = msg.mode;
   };
   ws.onclose = () => setTimeout(connect, 1000); // auto-reconnect
 }
@@ -185,6 +189,21 @@ async function createPeer(id, ip) {
 
   // Same picture + mixed sound we give MediaRecorder.
   for (const track of recordStream.getTracks()) pc.addTrack(track, recordStream);
+  // The audio channel must be two-way so a viewer can later talk back on it.
+  // If we send no sound ourselves, open an audio channel anyway, just to listen.
+  if (!recordStream.getAudioTracks().length) pc.addTransceiver('audio', { direction: 'sendrecv' });
+
+  // A viewer's mic arrives here. It plays only while the server says that
+  // viewer may talk; otherwise the element stays muted.
+  pc.ontrack = (e) => {
+    if (e.track.kind !== 'audio') return;
+    const el = new Audio();
+    el.autoplay = true;
+    el.srcObject = new MediaStream([e.track]);
+    el.muted = !viewerRows.get(id)?.canTalk;
+    peer.audio = el;
+    el.play().catch(() => {});
+  };
   try {
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
@@ -246,6 +265,10 @@ function closePeer(id) {
   const peer = peers.get(id);
   if (!peer) return;
   peer.pc.onconnectionstatechange = null;
+  if (peer.audio) {
+    peer.audio.srcObject = null;
+    peer.audio = null;
+  }
   peer.pc.close();
   peers.delete(id);
 }
@@ -426,9 +449,13 @@ function rttClass(ms) {
 }
 
 function renderViewers(list) {
+  viewerRows = new Map(list.map((v) => [v.id, v]));
+  // Only play the mics of viewers the server currently allows.
+  for (const [id, peer] of peers) if (peer.audio) peer.audio.muted = !viewerRows.get(id)?.canTalk;
+  renderHands(list);
   const tbody = $('viewers');
   if (!list.length) {
-    tbody.innerHTML = '<tr><td colspan="10" class="muted">No viewers yet.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="11" class="muted">No viewers yet.</td></tr>';
     return;
   }
   tbody.innerHTML = list
@@ -456,6 +483,7 @@ function renderViewers(list) {
         <td class="mono ${v.mode !== 'rtc' && v.bufferedKB > 500 ? 'bad' : ''}">${backlog}</td>
         <td class="mono">${dropped}${v.pingsLost ? ` / ${v.pingsLost} pings` : ''}</td>
         <td>${path}</td>
+        <td>${talkCell(v)}</td>
         <td><button data-kick="${v.id}">Remove</button></td>
       </tr>`;
     })
@@ -465,13 +493,57 @@ function renderViewers(list) {
 $('viewers').addEventListener('click', (e) => {
   const id = e.target.dataset?.kick;
   if (id) fetch('/api/host/kick', { method: 'POST', body: JSON.stringify({ id }) });
+  onTalkClick(e);
 });
+
+// ---------------- questions and talking back ----------------
+// Talk column: what this viewer is doing, and the host's buttons.
+function talkCell(v) {
+  const mode = $('talkMode').value;
+  const live = v.talking ? '<span class="good">talking</span> ' : '';
+  if (v.mode !== 'rtc') return v.hand ? '<span class="warn">hand up</span> <span class="muted">(needs WebRTC to talk)</span>' : '<span class="muted">-</span>';
+  if (mode === 'off') return v.hand ? '<span class="warn">hand up</span>' : '<span class="muted">off</span>';
+  if (mode === 'all') return live || '<span class="muted">may talk</span>';
+  if (v.canTalk) return `${live}<button data-deny="${v.id}">Stop</button>`;
+  return `${v.hand ? '<span class="warn">hand up</span> ' : ''}<button data-allow="${v.id}">Let talk</button>`;
+}
+
+function onTalkClick(e) {
+  const allow = e.target.dataset?.allow;
+  const deny = e.target.dataset?.deny;
+  if ((allow || deny) && ws?.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ type: 'allow_talk', id: allow || deny, allow: Boolean(allow) }));
+  }
+}
+
+// Raised hands, shown above the questions so the presenter sees them.
+function renderHands(list) {
+  const hands = list.filter((v) => v.hand);
+  $('hands').innerHTML = hands.length
+    ? hands.map((v) => `<span class="pill warn">${esc(v.name)}${v.mode === 'rtc' && $('talkMode').value === 'hand' ? ` <button data-allow="${v.id}">Let talk</button>` : ''}</span>`).join(' ')
+    : '<span class="muted">No hands raised.</span>';
+}
+$('hands').addEventListener('click', onTalkClick);
+
+function addQuestion(q) {
+  const li = document.createElement('li');
+  const time = new Date(q.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  li.innerHTML = `<span class="muted mono">${time}</span> <b>${esc(q.name)}</b>: ${esc(q.text)} <button class="link">Done</button>`;
+  li.querySelector('button').onclick = () => li.remove();
+  $('questions').prepend(li);
+  $('noQuestions').style.display = 'none';
+}
+
+$('talkMode').onchange = () => {
+  if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'talk_mode', mode: $('talkMode').value }));
+};
 
 async function refreshState() {
   const s = await (await fetch('/api/host/state')).json();
   $('title').textContent = s.title;
   $('qr').innerHTML = s.qrSvg;
   $('viewerUrl').textContent = s.viewerUrl;
+  $('secureUrl').textContent = s.secureUrl ? `To talk: ${s.secureUrl}` : 'Talking is off (no HTTPS)';
   $('pinLine').textContent = s.pin ? `PIN: ${s.pin}` : 'No PIN required';
   if (document.activeElement !== $('titleIn')) $('titleIn').value = s.title;
 

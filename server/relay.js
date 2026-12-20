@@ -27,6 +27,9 @@ const FRAME_BACKLOG_LIMIT = 300 * 1024;
 const VIDEO_CACHE_LIMIT = 4 * 1024 * 1024; // keep chunks so late joiners can catch up
 const PING_EVERY_MS = 1000;
 const MODES = ['rtc', 'video', 'frames'];
+const TALK_MODES = ['off', 'hand', 'all']; // who may use their mic: nobody, approved hands, everyone
+const QUESTION_MAX_CHARS = 300;
+const QUESTION_GAP_MS = 2000; // one question per viewer every 2 s, so nobody can flood the host
 
 export function isLoopback(addr = '') {
   return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
@@ -44,6 +47,12 @@ export class RelayHub {
     // the video for EVERY rtc viewer. Past this many, new viewers are told to
     // use the relay modes instead, so the laptop's CPU and upload don't choke.
     this.maxRtc = maxRtc;
+    // Talking back. The host decides at the start (and any time later):
+    //   off  = viewers can only watch and type questions
+    //   hand = a viewer raises a hand, the host approves them one by one
+    //   all  = every WebRTC viewer may turn on their mic
+    this.talkMode = 'off';
+    this.httpServers = [];
     this.wss = new WebSocketServer({ noServer: true, maxPayload: 8 * 1024 * 1024 });
     this.host = null;
     this.viewers = new Map(); // id -> viewer record
@@ -58,8 +67,14 @@ export class RelayHub {
     this.live = false;
     this.restartTimer = null;
 
-    httpServer.on('upgrade', (req, socket, head) => this.onUpgrade(req, socket, head));
+    this.attach(httpServer);
     this.pingTimer = setInterval(() => this.tick(), PING_EVERY_MS);
+  }
+
+  // The same hub can listen on several servers (plain HTTP and HTTPS).
+  attach(server) {
+    this.httpServers.push(server);
+    server.on('upgrade', (req, socket, head) => this.onUpgrade(req, socket, head));
   }
 
   // ---- HTTP Upgrade handshake (HTTP/1.1 101 Switching Protocols) ----
@@ -91,6 +106,7 @@ export class RelayHub {
     this.host = ws;
     console.log('[relay] host connected');
     this.sendDemand(this.countMode('video') > 0);
+    this.sendJson(ws, { type: 'talk_mode', mode: this.talkMode });
 
     ws.on('message', (data, isBinary) => {
       if (isBinary) {
@@ -131,6 +147,15 @@ export class RelayHub {
         this.live = true;
       } else if (msg.type === 'stopped') {
         this.stopStream();
+      } else if (msg.type === 'talk_mode' && TALK_MODES.includes(msg.mode)) {
+        this.setTalkMode(msg.mode);
+      } else if (msg.type === 'allow_talk') {
+        const v = this.viewers.get(msg.id);
+        if (v) {
+          v.approved = Boolean(msg.allow);
+          if (v.approved) v.hand = false; // their hand was answered
+          this.sendTalk(v);
+        }
       } else if (msg.type === 'signal') {
         // WebRTC signaling, host -> one viewer. We only pass it along.
         const v = this.viewers.get(msg.to);
@@ -145,6 +170,42 @@ export class RelayHub {
         this.stopStream();
       }
     });
+  }
+
+  // ---------------- talking back ----------------
+  setTalkMode(mode) {
+    this.talkMode = mode;
+    if (mode !== 'hand') for (const v of this.viewers.values()) v.approved = false;
+    for (const v of this.viewers.values()) this.sendTalk(v);
+    this.sendJson(this.host, { type: 'talk_mode', mode });
+  }
+
+  // May this viewer send their mic right now? The server decides, not the
+  // viewer's page, so a modified page can't give itself permission. (The host
+  // browser also ignores audio from anyone the server hasn't allowed.)
+  canTalk(v) {
+    if (v.mode !== 'rtc') return false; // the mic travels over the WebRTC connection
+    return this.talkMode === 'all' || (this.talkMode === 'hand' && v.approved);
+  }
+
+  // Tell one viewer what they're allowed to do.
+  sendTalk(v) {
+    const allowed = this.canTalk(v);
+    if (!allowed) v.talking = false;
+    this.sendJson(v.ws, { type: 'talk', allowed, mode: this.talkMode, hand: v.hand });
+  }
+
+  onQuestion(v, text) {
+    const now = Date.now();
+    const clean = String(text || '').replace(/\s+/g, ' ').trim().slice(0, QUESTION_MAX_CHARS);
+    if (!clean) return;
+    if (now - v.lastQuestionAt < QUESTION_GAP_MS) {
+      this.sendJson(v.ws, { type: 'question_ack', ok: false, reason: 'Too fast, wait a moment' });
+      return;
+    }
+    v.lastQuestionAt = now;
+    this.sendJson(this.host, { type: 'question', from: v.id, name: v.name, text: clean, at: now });
+    this.sendJson(v.ws, { type: 'question_ack', ok: Boolean(this.host) });
   }
 
   stopStream() {
@@ -271,6 +332,10 @@ export class RelayHub {
       bytesWindow: 0,
       kbps: 0,
       dropped: 0,
+      hand: false, // raised hand, waiting for the host
+      approved: false, // host said yes (used in "hand" talk mode)
+      talking: false, // viewer reports their mic is on
+      lastQuestionAt: 0,
     };
     if (v.mode === 'rtc' && this.countMode('rtc') >= this.maxRtc) {
       // Too many peer-to-peer streams already. Tell the viewer to reconnect in
@@ -299,6 +364,7 @@ export class RelayHub {
       if (this.lastFrame) this.sendTagged(v, MSG_FRAME, this.lastFrame);
     }
     if (!this.live) this.sendJson(ws, { type: 'stopped' });
+    this.sendTalk(v);
     this.sendDemand(false);
 
     ws.on('message', (data, isBinary) => {
@@ -310,6 +376,13 @@ export class RelayHub {
         return;
       }
       if (msg.type === 'pong') this.onPong(v, msg);
+      else if (msg.type === 'question') this.onQuestion(v, msg.text);
+      else if (msg.type === 'hand') {
+        v.hand = Boolean(msg.up) && !this.canTalk(v);
+        this.sendTalk(v);
+      } else if (msg.type === 'talking') {
+        v.talking = Boolean(msg.on) && this.canTalk(v);
+      }
       // WebRTC signaling, viewer -> host. We add the viewer's IP as the server
       // sees it, which helps the host when the browser hides its local address.
       else if (msg.type === 'signal' && v.mode === 'rtc') {
@@ -400,6 +473,9 @@ export class RelayHub {
       // Several viewers showing the SAME source IP means they sit behind one NAT
       // device (for example a student re-sharing the hotspot from their phone).
       sharedIp: perIp.get(v.ip),
+      hand: v.hand,
+      canTalk: this.canTalk(v),
+      talking: v.talking,
     }));
   }
 

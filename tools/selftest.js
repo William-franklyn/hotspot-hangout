@@ -6,6 +6,7 @@
 
 import { spawn } from 'node:child_process';
 import dgram from 'node:dgram';
+import https from 'node:https';
 import WebSocket from 'ws';
 
 const PORT = 18080;
@@ -17,7 +18,7 @@ const check = (ok, label) => {
 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-const server = spawn(process.execPath, ['server/index.js', '--port', String(PORT), '--title', 'Selftest', '--max-rtc', '1'], { stdio: 'pipe' });
+const server = spawn(process.execPath, ['server/index.js', '--port', String(PORT), '--title', 'Selftest', '--max-rtc', '1', '--https-port', '18443'], { stdio: 'pipe' });
 let log = '';
 server.stdout.on('data', (d) => (log += d));
 server.stderr.on('data', (d) => (log += d));
@@ -124,6 +125,48 @@ try {
   const r2Close = new Promise((r) => r2.ws.on('close', (code) => r(code)));
   const r2Code = await r2Close;
   check(r2.got.json.some((m) => m.type === 'rtc_full' && m.max === 1) && r2Code === 4002, 'rtc viewer past --max-rtc told rtc_full (close 4002)');
+
+  // ---- questions, raised hands, talking back ----
+  const last = (got, type) => got.json.filter((m) => m.type === type).pop();
+  r1.ws.send(JSON.stringify({ type: 'question', text: '  What is   NAT? ' }));
+  await sleep(200);
+  const q = hostMsgs.find((m) => m.type === 'question');
+  check(q && q.name === 'erin' && q.text === 'What is NAT?' && last(r1.got, 'question_ack')?.ok, 'typed question reaches the host, cleaned up, and is acknowledged');
+  r1.ws.send(JSON.stringify({ type: 'question', text: 'again' }));
+  await sleep(200);
+  check(last(r1.got, 'question_ack')?.ok === false && hostMsgs.filter((m) => m.type === 'question').length === 1, 'second question within 2 s is refused (flood limit)');
+
+  check(last(r1.got, 'talk')?.allowed === false, 'talking starts off');
+  r1.ws.send(JSON.stringify({ type: 'hand', up: true }));
+  await sleep(1200);
+  let erinRow = hostMsgs.filter((m) => m.type === 'stats').pop()?.viewers.find((v) => v.name === 'erin');
+  check(last(r1.got, 'talk')?.hand === true && erinRow?.hand === true, 'raised hand shows up for the viewer and the host');
+
+  host.send(JSON.stringify({ type: 'talk_mode', mode: 'hand' }));
+  host.send(JSON.stringify({ type: 'allow_talk', id: erinId, allow: true }));
+  await sleep(200);
+  check(last(r1.got, 'talk')?.allowed === true && last(r1.got, 'talk')?.hand === false, 'host approves the hand: viewer may talk, hand goes down');
+  host.send(JSON.stringify({ type: 'allow_talk', id: erinId, allow: false }));
+  await sleep(200);
+  check(last(r1.got, 'talk')?.allowed === false, 'host can take the mic away again');
+
+  host.send(JSON.stringify({ type: 'talk_mode', mode: 'all' }));
+  await sleep(200);
+  check(last(r1.got, 'talk')?.allowed === true && last(v1.got, 'talk')?.allowed === false, '"everyone" mode lets rtc viewers talk, not relay viewers (no WebRTC to carry the mic)');
+  host.send(JSON.stringify({ type: 'talk_mode', mode: 'off' }));
+  await sleep(200);
+  check(last(r1.got, 'talk')?.allowed === false, '"nobody" mode takes every mic away');
+
+  // ---- HTTPS copy of the site (needed for the viewer's mic) ----
+  const secure = await new Promise((r) => {
+    https.get('https://127.0.0.1:18443/api/info', { rejectUnauthorized: false }, (res) => {
+      let b = '';
+      const tls = res.socket.getProtocol(); // read now: the socket is gone after 'end'
+      res.on('data', (c) => (b += c));
+      res.on('end', () => r({ status: res.statusCode, body: JSON.parse(b), tls }));
+    }).on('error', (e) => r({ error: e.message }));
+  });
+  check(secure.status === 200 && secure.body.title === 'Selftest' && secure.body.securePort === 18443, `HTTPS server answers with a self-signed cert (${secure.tls || secure.error})`);
 
   // ---- PIN ----
   await fetch(`${base}/api/host/settings`, { method: 'POST', body: JSON.stringify({ pin: '4321' }) });

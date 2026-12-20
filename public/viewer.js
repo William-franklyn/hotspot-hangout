@@ -46,7 +46,7 @@ async function loadInfo() {
     $('status').textContent = 'Cannot reach the server. Are you on the same Wi-Fi/hotspot?';
   }
 }
-$('nameIn').value = localStorage.getItem('hh-name') || '';
+$('nameIn').value = params.get('name') || localStorage.getItem('hh-name') || '';
 
 $('joinBtn').onclick = () => {
   try { localStorage.setItem('hh-name', $('nameIn').value); } catch {}
@@ -64,7 +64,9 @@ $('joinBtn').onclick = () => {
 // ---------------- WebSocket ----------------
 function connect() {
   const q = new URLSearchParams({ role: 'viewer', mode, name: $('nameIn').value, pin: $('pinIn').value });
-  ws = new WebSocket(`ws://${location.host}/ws?${q}`);
+  // On the secure (HTTPS) link the WebSocket must be secure too: wss = WebSocket over TLS.
+  const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
+  ws = new WebSocket(`${scheme}://${location.host}/ws?${q}`);
   ws.binaryType = 'arraybuffer';
   setHud('Connecting...');
 
@@ -99,6 +101,11 @@ function connect() {
       updateSoundButton();
     } else if (msg.type === 'signal') {
       onSignal(msg.data);
+    } else if (msg.type === 'talk') {
+      onTalkPermission(msg);
+    } else if (msg.type === 'question_ack') {
+      $('askStatus').textContent = msg.ok ? 'Sent to the presenter.' : msg.reason || 'The presenter is not connected.';
+      if (msg.ok) $('askIn').value = '';
     } else if (msg.type === 'rtc_full') {
       fallBack(`WebRTC is full (max ${msg.max})`);
     } else if (msg.type === 'stopped') {
@@ -236,6 +243,12 @@ async function onSignal(data) {
       closePeer();
       createPeer();
       await pc.setRemoteDescription({ type: 'offer', sdp: fixSdp(data.sdp.sdp) });
+      // Make the audio channel two-way now, with no mic attached yet. Later,
+      // if the host lets us talk, we just plug the mic in (replaceTrack) and
+      // no new offer/answer round is needed.
+      for (const t of pc.getTransceivers()) {
+        if (t.receiver.track?.kind === 'audio') t.direction = 'sendrecv';
+      }
       await pc.setLocalDescription(await pc.createAnswer());
       ws.send(JSON.stringify({ type: 'signal', data: { sdp: pc.localDescription.toJSON() } }));
     } else if (data.candidate && pc) {
@@ -289,6 +302,7 @@ function createPeer() {
 
 function closePeer() {
   clearTimeout(rtcWatchdog);
+  stopTalking(true);
   if (!pc) return;
   pc.onconnectionstatechange = null;
   pc.close();
@@ -309,6 +323,108 @@ function fallBack(reason) {
   ws = null;
   old?.close();
   connect();
+}
+
+// ---------------- asking and talking ----------------
+// Typed questions and the raised hand travel over the WebSocket, so they work
+// in every mode. The voice itself rides back to the host on the WebRTC
+// connection, so talking needs rtc mode.
+let canTalk = false;
+let handUp = false;
+let micTrack = null;
+
+$('askBtn').onclick = (e) => {
+  e.stopPropagation();
+  const box = $('askbox');
+  box.style.display = box.style.display === 'block' ? 'none' : 'block';
+  if (box.style.display === 'block') $('askIn').focus();
+  $('askStatus').textContent = '';
+};
+$('askCancel').onclick = () => ($('askbox').style.display = 'none');
+$('askSend').onclick = () => {
+  const text = $('askIn').value.trim();
+  if (!text || ws?.readyState !== WebSocket.OPEN) return;
+  ws.send(JSON.stringify({ type: 'question', text }));
+  $('askStatus').textContent = 'Sending...';
+};
+$('askIn').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    $('askSend').click();
+  }
+});
+$('askbox').addEventListener('click', (e) => e.stopPropagation());
+
+$('handBtn').onclick = (e) => {
+  e.stopPropagation();
+  if (ws?.readyState !== WebSocket.OPEN) return;
+  ws.send(JSON.stringify({ type: 'hand', up: !handUp }));
+};
+
+// The server tells us what we may do. It changes whenever the host changes
+// the talk setting or answers our raised hand.
+function onTalkPermission(msg) {
+  canTalk = msg.allowed;
+  handUp = Boolean(msg.hand);
+  if (!canTalk) stopTalking();
+  $('talkBtn').style.display = canTalk ? '' : 'none';
+  // No hand to raise if everyone may already talk.
+  $('handBtn').style.display = canTalk ? 'none' : '';
+  $('handBtn').textContent = handUp ? 'Lower hand' : 'Raise hand';
+  $('handBtn').classList.toggle('on', handUp);
+  if (canTalk && msg.mode === 'hand') setHud('The presenter lets you talk. Tap "Talk".');
+  updateTalkButton();
+}
+
+function updateTalkButton() {
+  $('talkBtn').textContent = micTrack ? 'Mic: on' : 'Talk';
+  $('talkBtn').classList.toggle('on', Boolean(micTrack));
+}
+
+$('talkBtn').onclick = async (e) => {
+  e.stopPropagation();
+  if (micTrack) return stopTalking();
+  // Browsers only allow the microphone on secure (HTTPS) pages.
+  if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
+    if (info?.securePort) {
+      const url = `https://${location.hostname}:${info.securePort}/?name=${encodeURIComponent($('nameIn').value)}`;
+      if (confirm('To talk, your browser needs the secure link. Open it now? You may see a "not private" warning once: choose "Advanced" or "Show details", then continue.')) {
+        location.href = url;
+      }
+    } else {
+      alert('Talking is not available: the presenter started without HTTPS.');
+    }
+    return;
+  }
+  if (!pc || pc.connectionState !== 'connected') return alert('Talking needs the WebRTC connection. Wait until the video says "Live (WebRTC)".');
+  try {
+    const mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+    micTrack = mic.getAudioTracks()[0];
+    attachMic();
+    setHud('Live (WebRTC), your mic is on');
+  } catch (err) {
+    alert('Could not use the microphone: ' + err.message);
+  }
+  updateTalkButton();
+};
+
+function audioSender() {
+  return pc?.getTransceivers().find((t) => t.receiver.track?.kind === 'audio')?.sender;
+}
+
+function attachMic() {
+  const sender = audioSender();
+  if (sender && micTrack) sender.replaceTrack(micTrack).catch(() => {});
+  if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'talking', on: true }));
+}
+
+function stopTalking(keepQuiet = false) {
+  if (!micTrack) return;
+  audioSender()?.replaceTrack(null).catch(() => {});
+  micTrack.stop();
+  micTrack = null;
+  if (!keepQuiet && ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'talking', on: false }));
+  updateTalkButton();
 }
 
 // WebRTC's own counters for the Network panel.
