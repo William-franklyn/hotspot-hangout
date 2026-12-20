@@ -2,6 +2,8 @@
 // Captures the screen and pushes it to the server over ONE WebSocket:
 //   0x01 + WebM chunk  -> "video" viewers (MediaRecorder output, efficient)
 //   0x02 + JPEG image  -> "frames" viewers (works on browsers without MediaSource, e.g. iPhone)
+//   WebRTC             -> "rtc" viewers: video + sound go browser to browser over
+//                         RTP/UDP, and only the setup messages (signaling) use the WebSocket
 // Encoding only happens when at least one viewer of that kind is connected.
 
 const $ = (id) => document.getElementById(id);
@@ -15,8 +17,11 @@ let recorder = null;
 let recorderGen = 0; // increments every restart so stale chunks are ignored
 let sendChain = Promise.resolve(); // keeps chunks in order
 let frameTimer = null;
-let demand = { video: 0, frames: 0 };
+let demand = { video: 0, frames: 0, rtc: 0, rtcPeers: [] };
 let bytesSent = 0;
+
+// One RTCPeerConnection per rtc viewer: id -> { pc, ip, stats, last }
+const peers = new Map();
 
 // ---------------- WebSocket to our own server ----------------
 function connect() {
@@ -29,6 +34,7 @@ function connect() {
     const msg = JSON.parse(e.data);
     if (msg.type === 'demand') onDemand(msg);
     if (msg.type === 'stats') renderViewers(msg.viewers);
+    if (msg.type === 'signal') onSignal(msg);
   };
   ws.onclose = () => setTimeout(connect, 1000); // auto-reconnect
 }
@@ -75,6 +81,7 @@ async function startShare() {
     }
   }
 
+  applyContentHint();
   recordStream = buildRecordStream();
   $('preview').srcObject = stream; // the preview stays muted so you don't hear yourself twice
   stream.getVideoTracks()[0].addEventListener('ended', stopShare); // user clicked browser's "Stop sharing"
@@ -95,7 +102,7 @@ function buildRecordStream() {
   if (stream.getAudioTracks().length) labels.push('screen audio');
   if (micStream?.getAudioTracks().length) labels.push('microphone');
   $('audioInfo').textContent = labels.length
-    ? `Sending sound: ${labels.join(' + ')}. Opus to video viewers, raw PCM to iPhone viewers.`
+    ? `Sending sound: ${labels.join(' + ')}. Opus to WebRTC and video viewers, raw PCM to frames viewers.`
     : 'No sound is being sent. If you wanted screen audio, stop and share again, and turn on "Share audio" in the picker.';
   if (!sources.length) return new MediaStream([videoTrack]);
 
@@ -106,6 +113,7 @@ function buildRecordStream() {
 }
 
 function stopShare() {
+  closeAllPeers();
   stopRecorder();
   stopFrames();
   stopPcm();
@@ -123,8 +131,9 @@ function stopShare() {
 
 // The server tells us how many viewers of each kind exist.
 function onDemand(msg) {
-  demand = { video: msg.video, frames: msg.frames };
+  demand = { video: msg.video, frames: msg.frames, rtc: msg.rtc || 0, rtcPeers: msg.rtcPeers || [] };
   if (!stream) return;
+  syncPeers();
   if (demand.video > 0 && (!recorder || msg.restart)) startRecorder();
   if (demand.video === 0) stopRecorder();
   if (demand.frames > 0) {
@@ -133,6 +142,161 @@ function onDemand(msg) {
   } else {
     stopFrames();
     stopPcm();
+  }
+}
+
+// ---------------- WebRTC path (rtc viewers) ----------------
+// For each rtc viewer the browser builds a direct connection to that viewer and
+// sends the screen as real video: H.264 or VP8 with inter-frame compression,
+// over RTP on UDP. Lost packets are skipped instead of resent, and the encoder
+// lowers quality on a weak link instead of freezing. The server only relays
+// the setup messages.
+//
+// No STUN or TURN servers: everyone is on the same local network, so the
+// browsers can reach each other by their LAN addresses. This keeps it offline.
+const RTC_CONFIG = { iceServers: [] };
+
+// Chrome hides local IPs in ICE candidates behind random "xxxx.local" names
+// (mDNS) for privacy. Those names only resolve on the same subnet. The server
+// tells us the viewer's real IP, so we swap it in. If it's wrong, that one
+// candidate just fails its connectivity check, nothing else breaks.
+function fixLocalCandidate(cand, ip) {
+  if (!cand || !ip) return cand;
+  return cand.replace(/(candidate:\S+ \d+ \S+ \d+ )(\S+\.local)( )/i, `$1${ip}$3`);
+}
+
+// Open a connection for each rtc viewer the server lists, close the rest.
+function syncPeers() {
+  const wanted = new Map(demand.rtcPeers.map((p) => [p.id, p.ip]));
+  for (const id of peers.keys()) if (!wanted.has(id)) closePeer(id);
+  for (const [id, ip] of wanted) if (!peers.has(id)) createPeer(id, ip);
+}
+
+async function createPeer(id, ip) {
+  const pc = new RTCPeerConnection(RTC_CONFIG);
+  const peer = { pc, ip, stats: null, last: null };
+  peers.set(id, peer);
+
+  pc.onicecandidate = (e) => sendSignal(id, { candidate: e.candidate ? e.candidate.toJSON() : null });
+  pc.onconnectionstatechange = () => {
+    if (pc.connectionState === 'failed') closePeer(id); // the viewer falls back to the relay by itself
+    if (pc.connectionState === 'connected') applySenderSettings(pc); // some browsers only accept limits once connected
+  };
+
+  // Same picture + mixed sound we give MediaRecorder.
+  for (const track of recordStream.getTracks()) pc.addTrack(track, recordStream);
+  try {
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    await applySenderSettings(pc);
+    sendSignal(id, { sdp: pc.localDescription.toJSON() });
+  } catch (err) {
+    console.warn('WebRTC offer failed for', id, err);
+    closePeer(id);
+  }
+}
+
+async function onSignal(msg) {
+  const peer = peers.get(msg.from);
+  if (!peer) return;
+  const { sdp, candidate } = msg.data || {};
+  try {
+    if (sdp) await peer.pc.setRemoteDescription(sdp);
+    else if (candidate) {
+      await peer.pc.addIceCandidate({ ...candidate, candidate: fixLocalCandidate(candidate.candidate, msg.ip) });
+    }
+  } catch (err) {
+    console.warn('WebRTC signal error for', msg.from, err);
+  }
+}
+
+function sendSignal(to, data) {
+  if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'signal', to, data }));
+}
+
+// Bitrate cap and what to sacrifice when the network gets tight.
+async function applySenderSettings(pc) {
+  const motion = $('content').value === 'motion';
+  for (const sender of pc.getSenders()) {
+    if (sender.track?.kind !== 'video') continue;
+    const params = sender.getParameters();
+    if (!params.encodings || !params.encodings.length) params.encodings = [{}];
+    params.encodings[0].maxBitrate = Number($('bitrate').value);
+    params.encodings[0].maxFramerate = 30;
+    // Movie: keep it smooth and let it get a bit blurry. Slides: keep text
+    // sharp and let the frame rate drop.
+    params.degradationPreference = motion ? 'maintain-framerate' : 'maintain-resolution';
+    try {
+      await sender.setParameters(params);
+    } catch (err) {
+      console.warn('setParameters failed', err);
+    }
+  }
+}
+
+// contentHint tells the encoder what kind of picture this is. A shared screen
+// defaults to "detail", which keeps text sharp but drops frames, and that is
+// exactly why a movie looked choppy. "motion" asks for smooth frames instead.
+function applyContentHint() {
+  const track = stream?.getVideoTracks()[0];
+  if (track && 'contentHint' in track) track.contentHint = $('content').value === 'motion' ? 'motion' : 'detail';
+}
+
+function closePeer(id) {
+  const peer = peers.get(id);
+  if (!peer) return;
+  peer.pc.onconnectionstatechange = null;
+  peer.pc.close();
+  peers.delete(id);
+}
+
+function closeAllPeers() {
+  for (const id of [...peers.keys()]) closePeer(id);
+}
+
+// Once a second, read each connection's own counters (RTCPeerConnection.getStats).
+// These are measured by WebRTC itself over UDP, so they show the real media path.
+async function pollPeerStats() {
+  for (const [id, peer] of peers) {
+    let report;
+    try {
+      report = await peer.pc.getStats();
+    } catch {
+      continue;
+    }
+    const s = { kbps: 0, fps: null, width: null, rtt: null, lost: 0, codec: '', path: '' };
+    let bytes = 0;
+    let pairId = null;
+    report.forEach((r) => {
+      if (r.type === 'outbound-rtp' && r.kind === 'video') {
+        bytes += r.bytesSent || 0;
+        s.fps = r.framesPerSecond ?? s.fps;
+        s.width = r.frameWidth ? `${r.frameWidth}x${r.frameHeight}` : s.width;
+        const codec = r.codecId && report.get(r.codecId);
+        if (codec) s.codec = codec.mimeType.split('/')[1];
+      } else if (r.type === 'outbound-rtp' && r.kind === 'audio') {
+        bytes += r.bytesSent || 0;
+      } else if (r.type === 'remote-inbound-rtp' && r.kind === 'video') {
+        s.lost = r.packetsLost || 0;
+        if (r.roundTripTime != null) s.rtt = Math.round(r.roundTripTime * 1000);
+      } else if (r.type === 'transport' && r.selectedCandidatePairId) {
+        pairId = r.selectedCandidatePairId;
+      } else if (r.type === 'candidate-pair' && r.nominated && r.state === 'succeeded' && !pairId) {
+        pairId = r.id;
+      }
+    });
+    const pair = pairId && report.get(pairId);
+    if (pair) {
+      const local = report.get(pair.localCandidateId);
+      const remote = report.get(pair.remoteCandidateId);
+      if (remote) s.path = `${(remote.protocol || '').toUpperCase()} ${remote.address || remote.ip || '?'}:${remote.port} (${remote.candidateType})`;
+      if (s.rtt == null && pair.currentRoundTripTime != null) s.rtt = Math.round(pair.currentRoundTripTime * 1000);
+      if (local?.protocol) s.proto = local.protocol;
+    }
+    const now = performance.now();
+    if (peer.last) s.kbps = Math.round(((bytes - peer.last.bytes) * 8) / (now - peer.last.time));
+    peer.last = { bytes, time: now };
+    peer.stats = { ...s, state: peer.pc.connectionState };
   }
 }
 
@@ -272,15 +436,25 @@ function renderViewers(list) {
       const path = v.sharedIp > 1 ? `<span class="warn">NAT (${v.sharedIp} share IP)</span>`
         : v.inSubnet === false ? '<span class="warn">routed (other subnet)</span>'
         : '<span class="good">direct</span>';
+      // rtc viewers: the WebSocket only carries signaling, so throughput and
+      // loss come from WebRTC's own counters instead of the relay's.
+      const r = v.mode === 'rtc' ? peers.get(v.id)?.stats : null;
+      const mode = v.mode !== 'rtc' ? v.mode
+        : !r ? 'rtc <span class="muted">(waiting)</span>'
+        : r.state !== 'connected' ? `rtc <span class="warn">(${r.state})</span>`
+        : `rtc <span class="muted">${esc(r.codec)} ${r.width || ''} ${r.fps ?? '-'} fps</span>`;
+      const kbps = v.mode === 'rtc' ? (r ? r.kbps : 0) : v.kbps;
+      const backlog = v.mode === 'rtc' ? `<span class="muted" title="${esc(r?.path || '')}">UDP, n/a</span>` : `${v.bufferedKB} KB`;
+      const dropped = v.mode === 'rtc' ? `${r?.lost ?? 0} pkts` : `${v.dropped}`;
       return `<tr>
         <td>${esc(v.name)}${v.lagging ? ' <span class="bad">lagging</span>' : ''}</td>
         <td class="mono">${esc(v.ip)}:${v.port}</td>
-        <td>${v.mode}</td>
-        <td class="mono ${rttClass(v.rttAvg)}">${v.rtt ?? '-'} ms (${v.rttAvg ?? '-'})</td>
+        <td>${mode}</td>
+        <td class="mono ${rttClass(v.rttAvg)}">${v.rtt ?? '-'} ms (${v.rttAvg ?? '-'})${r?.rtt != null ? `<br><span class="muted">UDP ${r.rtt} ms</span>` : ''}</td>
         <td class="mono">${v.jitter} ms</td>
-        <td class="mono">${v.kbps} kbps</td>
-        <td class="mono ${v.bufferedKB > 500 ? 'bad' : ''}">${v.bufferedKB} KB</td>
-        <td class="mono">${v.dropped}${v.pingsLost ? ` / ${v.pingsLost} pings` : ''}</td>
+        <td class="mono">${kbps} kbps</td>
+        <td class="mono ${v.mode !== 'rtc' && v.bufferedKB > 500 ? 'bad' : ''}">${backlog}</td>
+        <td class="mono">${dropped}${v.pingsLost ? ` / ${v.pingsLost} pings` : ''}</td>
         <td>${path}</td>
         <td><button data-kick="${v.id}">Remove</button></td>
       </tr>`;
@@ -344,11 +518,24 @@ $('saveBtn').onclick = async () => {
 };
 $('shareBtn').onclick = startShare;
 $('stopBtn').onclick = stopShare;
-$('bitrate').onchange = () => stream && demand.video && startRecorder();
+$('bitrate').onchange = () => {
+  if (stream && demand.video) startRecorder();
+  for (const { pc } of peers.values()) applySenderSettings(pc); // WebRTC changes bitrate live, no restart
+};
+$('content').onchange = () => {
+  applyContentHint();
+  for (const { pc } of peers.values()) applySenderSettings(pc);
+};
 
-// Upload rate display
-setInterval(() => {
-  $('sendInfo').textContent = stream ? `upload ${Math.round((bytesSent * 8) / 1000)} kbps` : '';
+// Upload rate display: relay (WebSocket) plus every direct WebRTC stream
+setInterval(async () => {
+  await pollPeerStats();
+  let rtcKbps = 0;
+  for (const p of peers.values()) rtcKbps += p.stats?.kbps || 0;
+  const wsKbps = Math.round((bytesSent * 8) / 1000);
+  $('sendInfo').textContent = stream
+    ? `upload ${wsKbps + rtcKbps} kbps` + (peers.size ? ` (relay ${wsKbps}, WebRTC ${rtcKbps} to ${peers.size})` : '')
+    : '';
   bytesSent = 0;
 }, 1000);
 

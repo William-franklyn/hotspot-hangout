@@ -3,6 +3,12 @@
 // One "host" (the presenter's browser) pushes media; many "viewers" receive it.
 // For every viewer we keep live network stats: RTT, jitter, throughput,
 // dropped messages (backpressure) and NAT grouping.
+//
+// "rtc" viewers are different: their video does NOT pass through this server.
+// It goes straight from the host's browser to the viewer's browser over
+// WebRTC (RTP over UDP). For them the server is only the "signaling" channel:
+// it passes the offer, answer and ICE candidates back and forth so the two
+// browsers can find each other.
 
 import crypto from 'node:crypto';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -20,6 +26,7 @@ const VIDEO_BACKLOG_LIMIT = 1.5 * 1024 * 1024; // bytes waiting in a viewer's TC
 const FRAME_BACKLOG_LIMIT = 300 * 1024;
 const VIDEO_CACHE_LIMIT = 4 * 1024 * 1024; // keep chunks so late joiners can catch up
 const PING_EVERY_MS = 1000;
+const MODES = ['rtc', 'video', 'frames'];
 
 export function isLoopback(addr = '') {
   return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
@@ -30,9 +37,13 @@ export function cleanIp(addr = '') {
 }
 
 export class RelayHub {
-  constructor(httpServer, { getPin, getIface }) {
+  constructor(httpServer, { getPin, getIface, maxRtc = 6 }) {
     this.getPin = getPin;
     this.getIface = getIface;
+    // WebRTC is peer-to-peer, so the host laptop encodes one separate copy of
+    // the video for EVERY rtc viewer. Past this many, new viewers are told to
+    // use the relay modes instead, so the laptop's CPU and upload don't choke.
+    this.maxRtc = maxRtc;
     this.wss = new WebSocketServer({ noServer: true, maxPayload: 8 * 1024 * 1024 });
     this.host = null;
     this.viewers = new Map(); // id -> viewer record
@@ -79,7 +90,7 @@ export class RelayHub {
     if (this.host) this.host.close(4001, 'Replaced by a new host tab');
     this.host = ws;
     console.log('[relay] host connected');
-    this.sendDemand(this.countVideo() > 0);
+    this.sendDemand(this.countMode('video') > 0);
 
     ws.on('message', (data, isBinary) => {
       if (isBinary) {
@@ -120,6 +131,10 @@ export class RelayHub {
         this.live = true;
       } else if (msg.type === 'stopped') {
         this.stopStream();
+      } else if (msg.type === 'signal') {
+        // WebRTC signaling, host -> one viewer. We only pass it along.
+        const v = this.viewers.get(msg.to);
+        if (v && v.mode === 'rtc') this.sendJson(v.ws, { type: 'signal', data: msg.data });
       }
     });
 
@@ -215,15 +230,19 @@ export class RelayHub {
     if (!this.host || this.host.readyState !== WebSocket.OPEN) return;
     this.sendJson(this.host, {
       type: 'demand',
-      video: this.countVideo(),
-      frames: this.viewers.size - this.countVideo(),
+      video: this.countMode('video'),
+      frames: this.countMode('frames'),
+      rtc: this.countMode('rtc'),
+      // The host opens one RTCPeerConnection per id in this list (and closes
+      // any it has for ids that are gone), each one to a viewer it reaches by IP.
+      rtcPeers: [...this.viewers.values()].filter((v) => v.mode === 'rtc').map((v) => ({ id: v.id, ip: v.ip })),
       restart,
     });
   }
 
-  countVideo() {
+  countMode(mode) {
     let n = 0;
-    for (const v of this.viewers.values()) if (v.mode === 'video') n++;
+    for (const v of this.viewers.values()) if (v.mode === mode) n++;
     return n;
   }
 
@@ -237,7 +256,7 @@ export class RelayHub {
       ip,
       port: req.socket.remotePort, // the viewer's ephemeral TCP source port
       name: (params.get('name') || '').trim().slice(0, 24) || `viewer-${id}`,
-      mode: params.get('mode') === 'frames' ? 'frames' : 'video',
+      mode: MODES.includes(params.get('mode')) ? params.get('mode') : 'video',
       userAgent: String(req.headers['user-agent'] || '').slice(0, 80),
       joinedAt: Date.now(),
       synced: false,
@@ -253,6 +272,13 @@ export class RelayHub {
       kbps: 0,
       dropped: 0,
     };
+    if (v.mode === 'rtc' && this.countMode('rtc') >= this.maxRtc) {
+      // Too many peer-to-peer streams already. Tell the viewer to reconnect in
+      // a relay mode, where the host encodes once for everybody.
+      this.sendJson(ws, { type: 'rtc_full', max: this.maxRtc });
+      ws.close(4002, 'WebRTC is full');
+      return;
+    }
     this.viewers.set(id, v);
     console.log(`[relay] viewer ${v.name} joined from ${ip}:${v.port} (${v.mode}), total ${this.viewers.size}`);
     this.sendJson(ws, { type: 'hello', id, ip, port: v.port });
@@ -266,7 +292,7 @@ export class RelayHub {
       } else if (this.live) {
         this.scheduleRestart();
       }
-    } else {
+    } else if (v.mode === 'frames') {
       // Frames viewer: tell it the audio format (if any) so it can start playback,
       // then give it the most recent picture right away.
       if (this.audioRate) this.sendJson(ws, { type: 'audio_meta', rate: this.audioRate });
@@ -284,6 +310,11 @@ export class RelayHub {
         return;
       }
       if (msg.type === 'pong') this.onPong(v, msg);
+      // WebRTC signaling, viewer -> host. We add the viewer's IP as the server
+      // sees it, which helps the host when the browser hides its local address.
+      else if (msg.type === 'signal' && v.mode === 'rtc') {
+        this.sendJson(this.host, { type: 'signal', from: id, ip: v.ip, data: msg.data });
+      }
     });
     const bye = () => {
       if (!this.viewers.has(id)) return;

@@ -26,6 +26,12 @@
               <option value="3000000">3 Mbps (sharp text)</option>
             </select>
           </label>
+          <label class="muted">Content
+            <select id="content">
+              <option value="motion" selected>Movie / video (smooth)</option>
+              <option value="detail">Slides / text (sharp)</option>
+            </select>
+          </label>
           <label class="muted"><input type="checkbox" id="optScreenAudio" checked /> Screen audio</label>
           <label class="muted"><input type="checkbox" id="optMic" /> Microphone</label>
           <span id="sendInfo" class="muted mono"></span>
@@ -53,6 +59,8 @@
           RTT = application-level ping over the WebSocket (TCP). TCP backlog = bytes queued for that viewer that the
           network has not accepted yet. "NAT" means several viewers share one source IP, i.e. they reach you through
           another device that translates addresses (like a phone re-sharing your hotspot).
+          "rtc" viewers get the video straight from this browser over WebRTC (UDP), so their throughput and lost
+          packets come from WebRTC's own counters, and "UDP ms" is the round trip measured on the media path.
         </p>
       </section>
     </main>

@@ -1,5 +1,8 @@
 // viewer.js: runs on students' phones/laptops at http://HOST_IP:PORT/
-// Two playback modes:
+// Three playback modes, best first:
+//   rtc    -> WebRTC: real video (H.264/VP8) straight from the host's browser over
+//             RTP/UDP. Smooth, low delay, and it adapts to weak Wi-Fi. The WebSocket
+//             only carries the setup messages (signaling) and the pings.
 //   video  -> WebM chunks fed into MediaSource (smooth, low bandwidth); sound is inside the WebM
 //   frames -> independent JPEG images (works everywhere, e.g. iPhone Safari); sound arrives
 //             separately as raw PCM and is played with the Web Audio API
@@ -13,8 +16,19 @@ const TAG_AUDIO = 0x03;
 
 const VIDEO_MIME_TEST = 'video/webm; codecs="vp8"';
 const canUseVideo = 'MediaSource' in window && MediaSource.isTypeSupported(VIDEO_MIME_TEST);
-const mode = params.get('mode') || (canUseVideo ? 'video' : 'frames');
-$('modeLabel').textContent = mode === 'video' ? 'video (MediaSource)' : 'frames (JPEG)';
+const canUseRtc = 'RTCPeerConnection' in window;
+// If WebRTC can't connect (or the host is full), we drop to this relay mode.
+const fallbackMode = canUseVideo ? 'video' : 'frames';
+let mode = params.get('mode') || (canUseRtc ? 'rtc' : fallbackMode);
+
+const MODE_LABELS = { rtc: 'WebRTC (direct, UDP)', video: 'video (MediaSource)', frames: 'frames (JPEG)' };
+const usesVideoEl = () => mode !== 'frames'; // rtc and video both play in the <video> element
+function showMode() {
+  $('modeLabel').textContent = MODE_LABELS[mode];
+  $('video').style.display = usesVideoEl() ? 'block' : 'none';
+  $('frame').style.display = usesVideoEl() ? 'none' : 'block';
+}
+$('modeLabel').textContent = MODE_LABELS[mode];
 
 let ws = null;
 let info = null;
@@ -38,8 +52,7 @@ $('joinBtn').onclick = () => {
   try { localStorage.setItem('hh-name', $('nameIn').value); } catch {}
   $('join').style.display = 'none';
   $('stage').style.display = 'block';
-  $(mode === 'video' ? 'video' : 'frame').style.display = 'block';
-  $(mode === 'video' ? 'frame' : 'video').style.display = 'none';
+  showMode();
   // Browsers only allow sound after the user taps something. This tap counts,
   // so we unmute video now, and for frames mode we unlock the audio engine here.
   $('video').muted = !soundWanted;
@@ -57,6 +70,7 @@ function connect() {
 
   ws.onmessage = (e) => {
     if (typeof e.data !== 'string') {
+      if (mode === 'rtc') return; // rtc media never comes over the WebSocket
       net.bytes += e.data.byteLength;
       if (mode === 'video') return appendVideo(e.data);
       // Frames mode: read the 1-byte tag, then the payload.
@@ -83,13 +97,21 @@ function connect() {
       ensureAudio();
       audioCtx.resume().catch(() => {});
       updateSoundButton();
+    } else if (msg.type === 'signal') {
+      onSignal(msg.data);
+    } else if (msg.type === 'rtc_full') {
+      fallBack(`WebRTC is full (max ${msg.max})`);
     } else if (msg.type === 'stopped') {
+      if (mode === 'rtc') closePeer();
       setHud('Host is not sharing right now');
     }
   };
 
+  const thisWs = ws;
   ws.onclose = (e) => {
+    if (thisWs !== ws) return; // an old socket we replaced on purpose (mode switch)
     if (e.code === 4000) return setHud('You were removed by the host');
+    if (e.code === 4002) return; // rtc_full: fallBack() already reconnected
     // 1006 = abnormal close, e.g. Wi-Fi dropped or wrong PIN (HTTP 401 during the upgrade)
     setHud(`Disconnected (code ${e.code}), retrying...`);
     setTimeout(connect, 2000);
@@ -120,16 +142,16 @@ let audioRate = 0; // PCM sample rate announced by the host, 0 = no audio yet
 let nextPlayTime = 0; // when the next audio chunk should start, in the context's clock
 
 function thisModeHasAudio() {
-  return mode === 'video' ? streamHasAudio : audioRate > 0;
+  return usesVideoEl() ? streamHasAudio : audioRate > 0;
 }
 
 function isMuted() {
-  return mode === 'video' ? $('video').muted : !soundWanted;
+  return usesVideoEl() ? $('video').muted : !soundWanted;
 }
 
 function applyMute(muted) {
   soundWanted = !muted;
-  if (mode === 'video') {
+  if (usesVideoEl()) {
     $('video').muted = muted;
     $('video').play().catch(() => {});
   } else if (audioGain) {
@@ -181,6 +203,151 @@ function playPcm(buf) {
   if (nextPlayTime > now + 0.5) nextPlayTime = now + 0.2; // too far ahead: trim the backlog
   node.start(nextPlayTime);
   nextPlayTime += ab.duration;
+}
+
+// ---------------- rtc mode (WebRTC) ----------------
+// The host sends an offer (what it will send: video + audio, which codecs).
+// We answer, then both browsers try pairs of addresses (ICE) until one works.
+// No STUN/TURN servers: on a LAN the host's own address is enough, so this
+// works with no internet.
+let pc = null;
+let rtcWatchdog = null;
+let rtcLast = null; // previous getStats sample, to compute kbps
+const RTC_CONFIG = { iceServers: [] };
+const RTC_CONNECT_TIMEOUT_MS = 10000;
+
+// Browsers hide local IPs behind random "xxxx.local" names (mDNS). Those
+// don't resolve across a NAT (a re-shared hotspot), but we already know the
+// host's real IP: it's the address we loaded this page from.
+function fixLocalCandidate(cand) {
+  if (!cand) return cand;
+  return cand.replace(/(candidate:\S+ \d+ \S+ \d+ )(\S+\.local)( )/i, `$1${location.hostname}$3`);
+}
+
+function fixSdp(sdp) {
+  return sdp.replace(/^a=(candidate:.*)$/gm, (_line, c) => `a=${fixLocalCandidate(c)}`);
+}
+
+async function onSignal(data) {
+  if (mode !== 'rtc' || !data) return;
+  try {
+    if (data.sdp && data.sdp.type === 'offer') {
+      // A new offer means a new session (host started sharing again): start fresh.
+      closePeer();
+      createPeer();
+      await pc.setRemoteDescription({ type: 'offer', sdp: fixSdp(data.sdp.sdp) });
+      await pc.setLocalDescription(await pc.createAnswer());
+      ws.send(JSON.stringify({ type: 'signal', data: { sdp: pc.localDescription.toJSON() } }));
+    } else if (data.candidate && pc) {
+      await pc.addIceCandidate({ ...data.candidate, candidate: fixLocalCandidate(data.candidate.candidate) });
+    }
+  } catch (err) {
+    console.warn('WebRTC signal error', err);
+  }
+}
+
+function createPeer() {
+  pc = new RTCPeerConnection(RTC_CONFIG);
+  rtcLast = null;
+  setHud('Connecting (WebRTC)...');
+  pc.onicecandidate = (e) => {
+    if (ws?.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'signal', data: { candidate: e.candidate ? e.candidate.toJSON() : null } }));
+    }
+  };
+  pc.ontrack = (e) => {
+    const video = $('video');
+    const stream = e.streams[0] || new MediaStream([e.track]);
+    if (video.srcObject !== stream) video.srcObject = stream;
+    streamHasAudio = stream.getAudioTracks().length > 0;
+    video.muted = !soundWanted;
+    video.play().catch(() => {
+      video.muted = true;
+      video.play().catch(() => setHud('Tap the screen to start playback'));
+      updateSoundButton();
+    });
+    updateSoundButton();
+  };
+  const thisPc = pc;
+  pc.onconnectionstatechange = () => {
+    if (thisPc !== pc) return;
+    const st = pc.connectionState;
+    if (st === 'connected') {
+      clearTimeout(rtcWatchdog);
+      setHud('Live (WebRTC)');
+    } else if (st === 'failed') {
+      fallBack('WebRTC could not connect');
+    }
+  };
+  // If ICE never finds a working path (for example UDP blocked), don't leave
+  // the viewer staring at a black screen: switch to the TCP relay.
+  clearTimeout(rtcWatchdog);
+  rtcWatchdog = setTimeout(() => {
+    if (thisPc === pc && pc.connectionState !== 'connected') fallBack('WebRTC timed out');
+  }, RTC_CONNECT_TIMEOUT_MS);
+}
+
+function closePeer() {
+  clearTimeout(rtcWatchdog);
+  if (!pc) return;
+  pc.onconnectionstatechange = null;
+  pc.close();
+  pc = null;
+  $('video').srcObject = null;
+}
+
+// Give up on WebRTC and reconnect over the WebSocket relay instead.
+function fallBack(reason) {
+  if (mode !== 'rtc') return;
+  console.warn('Falling back to relay:', reason);
+  closePeer();
+  mode = fallbackMode;
+  showMode();
+  if (mode === 'frames') ensureAudio();
+  setHud(`${reason}, switching to ${mode} mode...`);
+  const old = ws;
+  ws = null;
+  old?.close();
+  connect();
+}
+
+// WebRTC's own counters for the Network panel.
+async function readRtcStats() {
+  if (!pc) return null;
+  const report = await pc.getStats();
+  const out = { kbps: 0, fps: null, size: null, lost: 0, jitter: null, codec: '', rtt: null, path: '' };
+  let bytes = 0;
+  let pairId = null;
+  report.forEach((r) => {
+    if (r.type === 'inbound-rtp') {
+      bytes += r.bytesReceived || 0;
+      if (r.kind === 'video') {
+        out.fps = r.framesPerSecond ?? null;
+        out.size = r.frameWidth ? `${r.frameWidth}x${r.frameHeight}` : null;
+        out.lost = r.packetsLost || 0;
+        out.jitter = r.jitter != null ? Math.round(r.jitter * 1000) : null;
+        const codec = r.codecId && report.get(r.codecId);
+        if (codec) out.codec = codec.mimeType;
+      }
+    } else if (r.type === 'transport' && r.selectedCandidatePairId) {
+      pairId = r.selectedCandidatePairId;
+    } else if (r.type === 'candidate-pair' && r.nominated && r.state === 'succeeded' && !pairId) {
+      pairId = r.id;
+    }
+  });
+  const pair = pairId && report.get(pairId);
+  if (pair) {
+    if (pair.currentRoundTripTime != null) out.rtt = Math.round(pair.currentRoundTripTime * 1000);
+    const local = report.get(pair.localCandidateId);
+    const remote = report.get(pair.remoteCandidateId);
+    if (local && remote) {
+      out.path = `${(local.protocol || '').toUpperCase()} ${local.address || local.ip || 'hidden'}:${local.port} -> ${remote.address || remote.ip || '?'}:${remote.port}`;
+    }
+  }
+  const now = performance.now();
+  if (rtcLast) out.kbps = Math.round(((bytes - rtcLast.bytes) * 8) / (now - rtcLast.time));
+  rtcLast = { bytes, time: now };
+  return out;
 }
 
 function resetVideo(mime, catchUp) {
@@ -265,9 +432,10 @@ async function loadWhoami() {
   } catch {}
 }
 
-setInterval(() => {
+setInterval(async () => {
   net.kbps = Math.round((net.bytes * 8) / 1000);
   net.bytes = 0;
+  const rtc = mode === 'rtc' ? await readRtcStats().catch(() => null) : null;
   if ($('netpanel').style.display !== 'block') return;
   const rows = [
     ['Server sees you as', `${net.myIp}:${net.myPort}`],
@@ -276,11 +444,22 @@ setInterval(() => {
     ['Same subnet?', whoami ? (whoami.sameSubnet ? 'yes (direct)' : 'no (routed or NAT)') : '?'],
     ['Round-trip time', net.rtt == null ? 'measuring...' : `${net.rtt} ms`],
     ['Jitter', net.jitter == null ? '-' : `${net.jitter} ms`],
-    ['Download', `${net.kbps} kbps`],
-    ['Transport', 'WebSocket over TCP'],
-    ['Mode', mode],
-    ['Audio', !thisModeHasAudio() ? 'host sends none' : isMuted() ? 'available, muted' : mode === 'video' ? 'Opus, playing' : `PCM ${audioRate} Hz, playing`],
+    ['Download', `${mode === 'rtc' ? rtc?.kbps ?? 0 : net.kbps} kbps`],
+    ['Transport', mode === 'rtc' ? 'Video: RTP over UDP (WebRTC). Signaling + pings: WebSocket over TCP' : 'WebSocket over TCP'],
+    ['Mode', MODE_LABELS[mode]],
+    ['Audio', !thisModeHasAudio() ? 'host sends none' : isMuted() ? 'available, muted' : usesVideoEl() ? 'Opus, playing' : `PCM ${audioRate} Hz, playing`],
   ];
+  if (mode === 'rtc') {
+    rows.push(
+      ['WebRTC state', pc ? pc.connectionState : 'waiting for the host'],
+      ['Media path', rtc?.path || '-'],
+      ['UDP round trip', rtc?.rtt == null ? '-' : `${rtc.rtt} ms`],
+      ['Codec', rtc?.codec || '-'],
+      ['Picture', rtc?.size ? `${rtc.size} at ${rtc.fps ?? '-'} fps` : '-'],
+      ['Packets lost', rtc ? `${rtc.lost} (skipped, never resent)` : '-'],
+      ['Media jitter', rtc?.jitter == null ? '-' : `${rtc.jitter} ms`],
+    );
+  }
   $('netInfo').innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');
 }, 1000);
 

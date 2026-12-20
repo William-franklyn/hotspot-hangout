@@ -77,6 +77,7 @@ npm start -- --ip 192.168.43.12     # force a specific network interface
 npm start -- --pin 4821             # viewers must enter this PIN
 npm start -- --title "Net Lab 3"    # title shown to viewers
 npm start -- --no-udp               # turn off discovery and echo
+npm start -- --max-rtc 6            # how many viewers get direct WebRTC video (default 6, 0 = off)
 ```
 
 ### Desktop app (for non-technical users)
@@ -102,7 +103,7 @@ Notes:
 
 ## 3. The big picture
 
-One laptop does everything. It runs a small server that both **serves the web pages** and **relays the video**. Everything travels over one TCP port (8080). Two small UDP services help devices find the laptop and measure the network.
+One laptop does everything. It runs a small server that **serves the web pages**, **relays the video** to some viewers, and **introduces** the others to the presenter's browser so they can get the video directly over **WebRTC**. Pages, the relay and the WebRTC setup messages all use one TCP port (8080). WebRTC video itself travels over UDP. Two small UDP services help devices find the laptop and measure the network.
 
 ```mermaid
 flowchart LR
@@ -113,20 +114,21 @@ flowchart LR
         H -- "WebSocket: video + JPEG frames" --> S
     end
 
+    H == "WebRTC: RTP over UDP<br/>(direct, browser to browser)" ==> P0["Phone or laptop<br/>rtc mode"]
+    S -. "TCP 8080<br/>signaling only" .-> P0
     S -- "TCP 8080<br/>HTTP + WebSocket" --> P1["Phone<br/>video mode"]
-    S -- "TCP 8080" --> P2["Laptop<br/>video mode"]
-    S -- "TCP 8080" --> P3["iPhone<br/>frames mode"]
+    S -- "TCP 8080" --> P3["Older browser<br/>frames mode"]
     S -. "UDP 41234<br/>broadcast beacon" .-> LAN(("Whole subnet"))
 ```
 
-**In plain words:** the presenter's browser records the screen and sends it to the server running on the same laptop. The server copies that stream to every viewer that is connected.
+**In plain words:** the presenter's browser captures the screen. For the first few viewers (6 by default) it sends real video **straight to each of them** over WebRTC. Everyone else gets it through the server, which copies one stream to all of them.
 
 The server is made of four parts:
 
 | File | Job | Network layer |
 | :--- | :--- | :--- |
 | `server/http-server.js` | Serves the pages and a small JSON API | Application (HTTP) |
-| `server/relay.js` | Receives the stream and fans it out; measures every viewer | Application (WebSocket) over Transport (TCP) |
+| `server/relay.js` | Receives the stream and fans it out; passes WebRTC setup messages; measures every viewer | Application (WebSocket) over Transport (TCP) |
 | `server/discovery.js` | Broadcasts "I'm here" beacons and runs an echo service | Transport (UDP) |
 | `server/net-utils.js` | Finds the right network interface and does subnet math | Network (IP) |
 
@@ -173,7 +175,38 @@ Key ideas:
 
 ## 5. How the screen gets to the phone
 
-Not every browser can play the same kind of stream, so the host can encode in two ways. Each viewer picks the best one it supports.
+Not every browser can play the same kind of stream, and some setups are bigger than others, so there are three ways to deliver the picture. Each viewer starts with the best one it supports and falls back automatically.
+
+### WebRTC mode (default)
+
+This is the mode that fixed choppy movies. The relay modes below send either self-made WebM chunks over TCP or separate JPEG pictures, and both struggle when everything on screen moves. WebRTC is the technology video calls use: the browser's built-in real-time encoder compresses the screen as **real video** (VP8 or H.264, sending one full picture and then mostly the changes), and sends it **straight to the viewer's browser over UDP**.
+
+```mermaid
+sequenceDiagram
+    participant H as Host browser
+    participant S as Server (signaling only)
+    participant V as Viewer browser
+    V->>S: join (mode=rtc)
+    S->>H: demand: rtcPeers [id, ip]
+    H->>S: offer (SDP: I will send VP8/H.264 video + Opus audio)
+    S->>V: offer
+    V->>S: answer (SDP)
+    S->>H: answer
+    H-->>V: ICE candidates (addresses to try), both ways via S
+    H->>V: RTP over UDP: video + sound, direct
+```
+
+- **Signaling:** two browsers can't find each other alone. The server passes their **offer**, **answer** and **ICE candidates** (lists of IP:port pairs to try) over the WebSocket that's already open. After that, the server is out of the media path.
+- **No internet needed:** normal video calls ask a STUN server on the internet to discover a public address. Here everyone is on the same LAN, so the browsers use their local addresses and the app passes `iceServers: []`.
+- **Hidden local IPs:** Chrome hides local addresses behind random `xxxx.local` names (mDNS) for privacy. Those names can't be looked up through a re-shared hotspot (NAT). The viewer already knows the host's real IP (it loaded the page from it), and the server tells the host each viewer's IP, so both sides swap the real IP in.
+- **UDP, not TCP:** a lost video packet is **skipped, never resent**, and the encoder lowers quality on a weak link instead of freezing. This is the "newest data wins" idea from frames mode, done properly.
+- **Content setting:** the host chooses **Movie / video (smooth)** or **Slides / text (sharp)**. This sets the screen track's `contentHint` and the sender's `degradationPreference`. A shared screen defaults to "detail", which keeps text sharp by dropping frames, and that's why movies used to look choppy. **Movie** keeps the frame rate and lets the picture get a little softer instead.
+- **The cost:** WebRTC is peer to peer, so the laptop encodes one separate copy for **every** WebRTC viewer. That's why only the first `--max-rtc` viewers (6 by default) get it. Anyone after that is told `rtc_full` and joins a relay mode, where the laptop encodes once for everybody. If WebRTC can't connect within 10 seconds (for example UDP is blocked), the viewer falls back by itself.
+- **Next step for a full class:** an **SFU** (Selective Forwarding Unit) such as LiveKit would let the laptop encode once and have the SFU copy the WebRTC stream to every student. That's the planned upgrade.
+
+### Relay modes
+
+The other two modes go through the server over TCP. The host only encodes for a mode when someone is watching in it.
 
 ```mermaid
 flowchart TD
@@ -191,18 +224,19 @@ flowchart TD
     G --> I["Frames viewer<br/>shows each JPEG"]
 ```
 
-| | **Video mode** | **Frames mode** |
-| :--- | :--- | :--- |
-| Used by | Chrome, Edge, Firefox, Android | iPhone Safari, older browsers |
-| Format | WebM (VP8 video + Opus audio) | Separate JPEG pictures + raw PCM audio |
-| Sound | Yes, inside the WebM | Yes, as a separate audio stream |
-| Smoothness | Smooth, about 24 fps | About 6 fps |
-| Bandwidth | Lower (about 0.8 to 3 Mbps, you choose) | Higher per frame |
-| If one piece is lost | **Breaks the video.** Each chunk depends on the ones before it. | **No problem.** Each picture stands alone. |
+| | **WebRTC mode** | **Video mode** | **Frames mode** |
+| :--- | :--- | :--- | :--- |
+| Used by | First 6 viewers on any modern browser | Later viewers, or when WebRTC fails | Browsers without MediaSource |
+| Path | Host browser → viewer, direct | Through the server | Through the server |
+| Transport | RTP over **UDP** | WebSocket over TCP | WebSocket over TCP |
+| Format | VP8/H.264 video + Opus audio | WebM (VP8 video + Opus audio) | Separate JPEG pictures + raw PCM audio |
+| Smoothness | Smooth, up to 30 fps, about 0.2 s delay | Smooth, about 24 fps | About 6 fps |
+| Host encodes | Once **per viewer** | Once for all | Once for all |
+| If one piece is lost | Skipped; quality drops briefly | **Breaks the video.** Each chunk depends on the ones before it. | **No problem.** Each picture stands alone. |
 
 That last row matters for networking. Video chunks are **dependent** data, so they need reliable, in-order delivery. JPEG frames are **independent**, so dropping one is fine because the next replaces it. This is the same reason real-time media often uses UDP while file downloads use TCP.
 
-Force a mode by opening the viewer URL with `?mode=frames` or `?mode=video`.
+Force a mode by opening the viewer URL with `?mode=rtc`, `?mode=video` or `?mode=frames`.
 
 ### Sound
 
@@ -359,13 +393,15 @@ The host dashboard updates this table every second for each viewer.
 | Column | Plain meaning | Technical detail |
 | :--- | :--- | :--- |
 | **Source IP:port** | Where the viewer's connection comes from | The remote half of the TCP 4-tuple. The port is an ephemeral port chosen by the viewer's OS. |
-| **Mode** | Video or frames | Chosen by the viewer from browser support |
+| **Mode** | rtc, video or frames | Chosen by the viewer from browser support. For rtc it also shows the codec, picture size and frames per second. |
 | **RTT (avg)** | How long a message takes to go there and back | Application-level ping/pong over the WebSocket. Average is smoothed like TCP's SRTT: `avg += (rtt − avg) / 8` (RFC 6298). |
 | **Jitter** | How much the delay keeps changing | RTP-style smoothing: `J += (abs(rtt − prevRtt) − J) / 16` (RFC 3550). High jitter means choppy playback. |
 | **Throughput** | How fast data is flowing to that viewer right now | Bytes sent in the last second × 8 / 1000 = kbps |
 | **TCP backlog** | Data waiting that the network hasn't taken yet | `ws.bufferedAmount`. Growing backlog = congestion or weak signal. |
-| **Dropped** | Frames skipped or resyncs for this viewer, plus lost pings | Pings with no reply after 5 s count as lost |
+| **Dropped** | Frames skipped or resyncs for this viewer, plus lost pings | Pings with no reply after 5 s count as lost. For rtc viewers: RTP packets lost on UDP. |
 | **Path** | How the viewer reaches you | **direct** = same subnet · **NAT** = shares an IP with others · **routed** = different subnet |
+
+For **rtc** viewers the WebSocket only carries pings and signaling, so **Throughput** and **Dropped** come from WebRTC's own counters (`RTCPeerConnection.getStats()`), there is no TCP backlog, and the RTT cell adds **UDP ms**, the round trip measured on the media path itself. Hover the backlog cell to see the exact UDP address pair in use. The viewer's **Network** panel shows the same: media path, UDP round trip, codec, frames per second, lost packets and media jitter.
 
 Rough guide for Wi-Fi:
 
@@ -433,6 +469,8 @@ flowchart TB
 | HTTP methods, status codes, headers | `server/http-server.js`, terminal request log |
 | Protocol upgrade (HTTP → WebSocket) | `relay.js` → `onUpgrade()` |
 | Application protocol design | 1-byte type header: `0x01` video, `0x02` JPEG |
+| Signaling, SDP, ICE | `relay.js` (`signal` forwarding), `host.js` / `viewer.js` WebRTC sections |
+| Real-time media over UDP (RTP) | WebRTC mode, `getStats()` numbers in both dashboards |
 | TCP connection identity | Source IP:port column, `/api/whoami` |
 | Keep-alive | `server.keepAliveTimeout`, TCP probe uses one connection |
 | Flow control / backpressure | `bufferedAmount` checks in `relay.js` |
@@ -483,6 +521,8 @@ sudo ufw allow 8080/tcp
 sudo ufw allow 41234:41235/udp
 ```
 
+**WebRTC video:** the presenter's **browser** sends it from a random UDP port, so the firewall rule is for the browser, not for port 8080. If Windows asks whether Chrome or Edge may use the network, click **Allow** for private networks. If WebRTC is blocked, viewers fall back to the relay after 10 seconds, so nothing breaks.
+
 **macOS:** click **Allow** when asked whether `node` can accept incoming connections. For screen capture, enable your browser under System Settings → Privacy & Security → Screen Recording.
 
 ---
@@ -494,7 +534,7 @@ sudo ufw allow 41234:41235/udp
 | Query parameter | Values |
 | :--- | :--- |
 | `role` | `host` (localhost only) or `viewer` |
-| `mode` | `video` or `frames` (viewers) |
+| `mode` | `rtc`, `video` or `frames` (viewers) |
 | `name` | Display name, up to 24 characters |
 | `pin` | Required if the host set a PIN |
 
@@ -517,7 +557,12 @@ Server → frames viewer: because a frames viewer gets both pictures and sound o
 | host → server | `video_start` | New recorder epoch begins; next chunk is the WebM header |
 | host → server | `audio_meta` | Announces PCM `rate` (sample rate) for frames viewers |
 | host → server | `live` / `stopped` | Sharing started / stopped |
-| server → host | `demand` | How many video and frames viewers; `restart` asks for a new epoch |
+| server → host | `demand` | How many rtc, video and frames viewers; `rtcPeers` lists each rtc viewer's `id` and `ip`; `restart` asks for a new epoch |
+| host → server | `signal` | WebRTC offer or ICE candidate for viewer `to` (passed on as is) |
+| server → host | `signal` | Viewer's answer or ICE candidate, with `from` (viewer id) and `ip` |
+| viewer → server | `signal` | Answer or ICE candidate for the host |
+| server → viewer | `signal` | Host's offer or ICE candidate |
+| server → viewer | `rtc_full` | WebRTC limit reached (`max`); the viewer reconnects in a relay mode |
 | server → host | `stats` | Network Inspector rows, every second |
 | server → viewer | `hello` | Your IP and port as the server sees them |
 | server → viewer | `video_start` | Reset the player; `catchUp: true` means jump to live edge |
@@ -525,7 +570,7 @@ Server → frames viewer: because a frames viewer gets both pictures and sound o
 | server → viewer | `ping` | Includes your last RTT and jitter |
 | viewer → server | `pong` | Echoes the ping's `seq` |
 
-Close code `4000` = removed by host. Close code `4001` = another host tab took over.
+Close code `4000` = removed by host. Close code `4001` = another host tab took over. Close code `4002` = WebRTC is full, rejoin in a relay mode.
 
 ### HTTP API
 
@@ -546,12 +591,12 @@ hotspot-hangout/
 ├── server/
 │   ├── index.js          start-up: flags, picks interface, prints URLs + terminal QR
 │   ├── http-server.js    raw node:http server, routes, request log
-│   ├── relay.js          WebSocket hub: fan-out, late joiners, backpressure, RTT/jitter stats
+│   ├── relay.js          WebSocket hub: fan-out, WebRTC signaling, late joiners, backpressure, RTT/jitter stats
 │   ├── discovery.js      UDP broadcast beacons, discovery replies, echo service
 │   └── net-utils.js      interface detection and subnet math
 ├── public/
-│   ├── host.html, host.js       presenter dashboard: capture, encoding, Network Inspector
-│   ├── index.html, viewer.js    viewer page: MediaSource video or JPEG frames, Network panel
+│   ├── host.html, host.js       presenter dashboard: capture, WebRTC peers, encoding, Network Inspector
+│   ├── index.html, viewer.js    viewer page: WebRTC, MediaSource video or JPEG frames, Network panel
 │   └── style.css
 ├── tools/
 │   ├── discover.js       find hosts with UDP broadcast
@@ -571,16 +616,17 @@ hotspot-hangout/
 npm test
 ```
 
-The self-test starts a real server and checks 16 things, including:
+The self-test starts a real server and checks 26 things, including:
 
 - HTTP routes, `404` for unknown paths, and that host pages work from localhost
 - A fake host streaming to a video viewer and a frames viewer, with the 1-byte header stripped correctly
 - A late joiner receiving the cached video epoch
+- WebRTC signaling: the host is told about rtc viewers, offers and answers are forwarded with the viewer's id and IP, rtc viewers get no relay media, and a viewer past `--max-rtc` is told `rtc_full`
 - RTT being measured and three local viewers grouped as NAT
 - A wrong PIN rejected with `HTTP 401` during the WebSocket upgrade
 - The UDP echo service and UDP discovery replies
 
-It was also tested by hand in Chrome (1080p video playback and JPEG mode) and on real phones over an offline phone hotspot with several viewers.
+It was also tested by hand in Chrome (1080p video playback and JPEG mode) and on real phones over an offline phone hotspot with several viewers. WebRTC mode was tested with two Chrome instances on one LAN: the viewer connected directly over UDP with no internet, and fell back to video mode when the WebRTC limit was set to 0.
 
 ---
 
@@ -596,6 +642,9 @@ It was also tested by hand in Chrome (1080p video playback and JPEG mode) and on
 | Black screen on macOS | No screen recording permission | System Settings → Privacy & Security → Screen Recording |
 | Viewer says "Tap the screen to start playback" | Mobile browsers block autoplay | Tap once |
 | Video freezes for one viewer | Viewer is **lagging** (weak signal) | Move closer, lower the bitrate, or use `?mode=frames` |
+| Movie still looks choppy | Content set to **Slides / text**, or the viewer is in a relay mode | Set Content to **Movie / video**; check the viewer's Mode says WebRTC |
+| Viewer says "WebRTC timed out, switching to video mode" | UDP blocked by a firewall, or the browser hid its address | Allow the browser through the firewall (see Ports and firewall). The relay still works. |
+| Laptop fan loud, video stutters for everyone | Too many WebRTC viewers, each encoded separately | Lower `--max-rtc` (for example `npm start -- --max-rtc 3`) |
 | Laggy for everyone | Hotspot overloaded | Lower bitrate to 0.8 Mbps; use 5 GHz if the hotspot supports it |
 | `npm run discover` finds nothing | UDP blocked or different subnet | Allow UDP 41234; check both devices are on the same network |
 | VPN on the laptop | VPN changes routes | Turn the VPN off |
@@ -610,6 +659,8 @@ It was also tested by hand in Chrome (1080p video playback and JPEG mode) and on
 - On macOS, Chrome can share sound from a **browser tab** but not from the whole computer. On Windows and ChromeOS, "Share system audio" works for the whole screen.
 - In one room, keep the microphone off or viewers' speakers low, or you'll get echo and feedback.
 - One presenter at a time.
+- WebRTC is peer to peer, so each WebRTC viewer costs the laptop one more encode and one more copy of the upload. The `--max-rtc` limit (6 by default) keeps this safe; a whole class needs an SFU such as LiveKit, which is the next planned step.
+- Some browsers, especially Safari, hide or skip their local addresses until a page has camera or mic permission. If they can't connect, they fall back to a relay mode after 10 seconds.
 - Plain HTTP, not HTTPS. Traffic on the local network is not encrypted; use a PIN and a password-protected hotspot.
 - The landing page in `site/` is just a website. The app itself must run on a laptop on the local network; it can't be hosted online.
 

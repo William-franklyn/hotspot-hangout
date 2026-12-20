@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // selftest.js: starts the server on a spare port and checks HTTP, the
-// WebSocket relay (with a fake host), PIN protection, RTT stats and UDP.
+// WebSocket relay (with a fake host), WebRTC signaling, PIN protection,
+// RTT stats and UDP.
 // Usage: npm test
 
 import { spawn } from 'node:child_process';
@@ -16,7 +17,7 @@ const check = (ok, label) => {
 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-const server = spawn(process.execPath, ['server/index.js', '--port', String(PORT), '--title', 'Selftest'], { stdio: 'pipe' });
+const server = spawn(process.execPath, ['server/index.js', '--port', String(PORT), '--title', 'Selftest', '--max-rtc', '1'], { stdio: 'pipe' });
 let log = '';
 server.stdout.on('data', (d) => (log += d));
 server.stderr.on('data', (d) => (log += d));
@@ -94,6 +95,36 @@ try {
   check(alice && typeof alice.rtt === 'number', `RTT measured (${alice?.rtt} ms)`);
   check(alice && alice.sharedIp === 4, 'NAT grouping counts 4 viewers on one source IP');
 
+  // ---- WebRTC signaling ----
+  // The server never touches rtc media; it only forwards offers, answers and
+  // ICE candidates between the host and one viewer, adding the viewer's IP.
+  const r1 = openViewer('rtc', 'erin');
+  await r1.ready;
+  await sleep(300);
+  const rtcDemand = hostMsgs.filter((m) => m.type === 'demand').pop();
+  const erinId = rtcDemand?.rtcPeers?.[0]?.id;
+  check(rtcDemand && rtcDemand.rtc === 1 && erinId && rtcDemand.rtcPeers[0].ip === '127.0.0.1', 'host told about 1 rtc viewer with its id and IP');
+  check(rtcDemand && rtcDemand.frames === 2 && rtcDemand.video === 2, 'rtc viewer not counted as a frames or video viewer');
+
+  host.send(JSON.stringify({ type: 'signal', to: erinId, data: { sdp: { type: 'offer', sdp: 'v=0 fake' } } }));
+  await sleep(200);
+  check(r1.got.json.some((m) => m.type === 'signal' && m.data?.sdp?.type === 'offer'), 'host offer forwarded to the rtc viewer');
+
+  r1.ws.send(JSON.stringify({ type: 'signal', data: { sdp: { type: 'answer', sdp: 'v=0 fake' } } }));
+  await sleep(200);
+  const fwd = hostMsgs.find((m) => m.type === 'signal');
+  check(fwd && fwd.from === erinId && fwd.ip === '127.0.0.1' && fwd.data.sdp.type === 'answer', 'viewer answer forwarded to host with viewer id and IP');
+
+  host.send(Buffer.concat([Buffer.from([0x01]), Buffer.alloc(100, 1)]));
+  host.send(Buffer.concat([Buffer.from([0x02]), Buffer.alloc(100, 2)]));
+  await sleep(200);
+  check(r1.got.bin.length === 0, 'rtc viewer gets no relay media over the WebSocket');
+
+  const r2 = openViewer('rtc', 'fred'); // --max-rtc 1, so this one must be turned away
+  const r2Close = new Promise((r) => r2.ws.on('close', (code) => r(code)));
+  const r2Code = await r2Close;
+  check(r2.got.json.some((m) => m.type === 'rtc_full' && m.max === 1) && r2Code === 4002, 'rtc viewer past --max-rtc told rtc_full (close 4002)');
+
   // ---- PIN ----
   await fetch(`${base}/api/host/settings`, { method: 'POST', body: JSON.stringify({ pin: '4321' }) });
   const bad = new WebSocket(`ws://127.0.0.1:${PORT}/ws?role=viewer&pin=0000`);
@@ -120,7 +151,7 @@ try {
   check(reply && reply.app === 'hotspot-hangout' && reply.url, 'UDP discovery query answered');
   udp.close();
 
-  [host, v1.ws, f1.ws, v2.ws].forEach((w) => w.close());
+  [host, v1.ws, f1.ws, v2.ws, f2.ws, r1.ws].forEach((w) => w.close());
 } catch (e) {
   console.error(e);
   failures++;

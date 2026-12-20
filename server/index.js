@@ -10,7 +10,7 @@ import { Discovery, DISCOVERY_PORT, ECHO_PORT } from './discovery.js';
 import { pickInterface, listInterfaces } from './net-utils.js';
 
 function parseArgs(argv) {
-  const args = { port: 8080, ip: '', pin: '', title: 'Hotspot Hangout Live', udp: true };
+  const args = { port: 8080, ip: '', pin: '', title: 'Hotspot Hangout Live', udp: true, maxRtc: 6 };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--port') args.port = Number(argv[++i]);
@@ -18,8 +18,9 @@ function parseArgs(argv) {
     else if (a === '--pin') args.pin = argv[++i];
     else if (a === '--title') args.title = argv[++i];
     else if (a === '--no-udp') args.udp = false;
+    else if (a === '--max-rtc') args.maxRtc = Math.max(0, Number(argv[++i]) || 0);
     else if (a === '--help' || a === '-h') {
-      console.log(`Usage: npm start -- [--port 8080] [--ip 10.42.0.1] [--pin 1234] [--title "Net Lab"] [--no-udp]`);
+      console.log(`Usage: npm start -- [--port 8080] [--ip 10.42.0.1] [--pin 1234] [--title "Net Lab"] [--no-udp] [--max-rtc 6]`);
       process.exit(0);
     }
   }
@@ -42,6 +43,7 @@ const server = createHttpServer(state);
 state.relay = new RelayHub(server, {
   getPin: () => state.pin,
   getIface: () => state.iface,
+  maxRtc: args.maxRtc,
 });
 
 if (args.udp) {
@@ -67,7 +69,8 @@ server.listen(state.port, '0.0.0.0', async () => {
   console.log(`  Viewer URL     : ${viewerUrl}`);
   console.log(`  Interface      : ${i.name}  ${i.ip}/${i.prefix}  (${i.hint || 'manual'})`);
   console.log(`  Subnet         : network ${i.network}, broadcast ${i.broadcast}, ${i.usableHosts} usable hosts`);
-  console.log(`  TCP ${state.port}       : HTTP + WebSocket relay`);
+  console.log(`  TCP ${state.port}       : HTTP + WebSocket relay + WebRTC signaling`);
+  console.log(`  WebRTC         : up to ${args.maxRtc} viewers get direct UDP video, the rest use the relay`);
   if (args.udp) console.log(`  UDP ${DISCOVERY_PORT}      : discovery beacons   UDP ${ECHO_PORT}: echo for probe tests`);
   if (state.pin) console.log(`  PIN            : ${state.pin}`);
   const others = listInterfaces().filter((x) => x.ip !== i.ip);
