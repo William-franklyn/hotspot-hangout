@@ -13,7 +13,7 @@ import { startTunnel, INSTALL_HELP } from './tunnel.js';
 import crypto from 'node:crypto';
 
 function parseArgs(argv) {
-  const args = { port: 8080, ip: '', pin: '', title: 'Hotspot Hangout Live', udp: true, maxRtc: 6, httpsPort: 8443, online: false };
+  const args = { port: 8080, ip: '', pin: '', title: 'Hotspot Hangout Live', udp: true, maxRtc: 6, httpsPort: 8443, online: false, sfu: true };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--port') args.port = Number(argv[++i]);
@@ -24,9 +24,10 @@ function parseArgs(argv) {
     else if (a === '--https-port') args.httpsPort = Number(argv[++i]);
     else if (a === '--no-https') args.httpsPort = 0;
     else if (a === '--online') args.online = true;
+    else if (a === '--no-sfu') args.sfu = false;
     else if (a === '--max-rtc') args.maxRtc = Math.max(0, Number(argv[++i]) || 0);
     else if (a === '--help' || a === '-h') {
-      console.log(`Usage: npm start -- [--port 8080] [--ip 10.42.0.1] [--pin 1234] [--title "Net Lab"] [--no-udp] [--max-rtc 6] [--https-port 8443 | --no-https] [--online]`);
+      console.log(`Usage: npm start -- [--port 8080] [--ip 10.42.0.1] [--pin 1234] [--title "Net Lab"] [--no-udp] [--max-rtc 6] [--https-port 8443 | --no-https] [--online] [--no-sfu]`);
       process.exit(0);
     }
   }
@@ -71,6 +72,7 @@ state.relay = new RelayHub(server, {
   getPin: () => state.pin,
   getIface: () => state.iface,
   maxRtc: args.maxRtc,
+  sfu: args.sfu,
 });
 
 // A second, HTTPS copy of the same site. Only needed for viewers who want to
@@ -119,7 +121,9 @@ server.listen(state.port, '0.0.0.0', async () => {
   console.log(`  Subnet         : network ${i.network}, broadcast ${i.broadcast}, ${i.usableHosts} usable hosts`);
   console.log(`  TCP ${state.port}       : HTTP + WebSocket relay + WebRTC signaling`);
   if (args.httpsPort) console.log(`  Secure URL     : https://${i.ip}:${args.httpsPort}   (for viewers who want to talk; accept the warning once)`);
-  console.log(`  WebRTC         : up to ${args.maxRtc} viewers get direct UDP video, the rest use the relay`);
+  console.log(args.sfu
+    ? '  SFU            : host publishes once, mediasoup forwards to every viewer (360p/720p/1080p layers)'
+    : `  WebRTC         : up to ${args.maxRtc} viewers get direct UDP video, the rest use the relay`);
   if (args.udp) console.log(`  UDP ${DISCOVERY_PORT}      : discovery beacons   UDP ${ECHO_PORT}: echo for probe tests`);
   if (state.pin) console.log(`  PIN            : ${state.pin}`);
   const others = listInterfaces().filter((x) => x.ip !== i.ip);

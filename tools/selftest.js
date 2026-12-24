@@ -22,7 +22,14 @@ const server = spawn(process.execPath, ['server/index.js', '--port', String(PORT
 let log = '';
 server.stdout.on('data', (d) => (log += d));
 server.stderr.on('data', (d) => (log += d));
-await sleep(800);
+// Wait for the server (mediasoup worker startup can take a moment).
+for (let i = 0; i < 40; i++) {
+  try {
+    const r = await fetch(`${base}/api/info`);
+    if (r.ok) break;
+  } catch {}
+  await sleep(250);
+}
 
 try {
   // ---- HTTP ----
@@ -184,6 +191,42 @@ try {
   check(fakeHostResult === 403, 'tunnel visitor cannot connect as host over WebSocket');
   const offlineInfo = await (await fetch(`${base}/api/info`)).json();
   check(Array.isArray(offlineInfo.iceServers) && offlineInfo.iceServers.length === 0, 'offline mode uses no STUN servers');
+
+  // ---- SFU (mediasoup on the host laptop) ----
+  // Host publishes once; mediasoup forwards a layer to each sfu viewer.
+  // Here we check signaling and authorization without a real browser.
+  const sfuInfo = await (await fetch(`${base}/api/info`)).json();
+  check(sfuInfo.sfuAvailable === true, 'SFU available for local viewers');
+  const s1 = openViewer('sfu', 'gina');
+  await s1.ready;
+  await sleep(400);
+  const sfuDemand = hostMsgs.filter((m) => m.type === 'demand').pop();
+  check(sfuDemand && sfuDemand.sfu === 1 && sfuDemand.sfuReady === true, 'host told about 1 sfu viewer, SFU ready');
+  const sfuReq = (ws, got, reqId, method, data = {}) => new Promise((resolve) => {
+    const iv = setInterval(() => {
+      const m = got.json.find((x) => x.type === 'sfu_response' && x.reqId === reqId);
+      if (m) { clearInterval(iv); resolve(m); }
+    }, 50);
+    ws.send(JSON.stringify({ type: 'sfu_request', reqId, method, data }));
+    setTimeout(() => { clearInterval(iv); resolve(null); }, 3000);
+  });
+  const caps = await sfuReq(s1.ws, s1.got, 1, 'getCaps');
+  const codecNames = caps?.data?.rtpCapabilities?.codecs?.map((c) => c.mimeType) || [];
+  check(caps?.ok && codecNames.includes('video/VP8') && codecNames.includes('audio/opus'), 'SFU router offers VP8 + Opus');
+  const transport = await sfuReq(s1.ws, s1.got, 2, 'createTransport', { direction: 'recv' });
+  check(transport?.ok && transport.data.id && transport.data.iceCandidates.length > 0, 'SFU creates a WebRTC transport with ICE candidates');
+  const micDenied = await sfuReq(s1.ws, s1.got, 3, 'produce', {
+    kind: 'audio', rtpParameters: { codecs: [], encodings: [] }, appData: { source: 'mic' },
+  });
+  check(micDenied && micDenied.ok === false, 'viewer mic publish refused while talking is off (server decides)');
+  const screenDenied = await sfuReq(s1.ws, s1.got, 4, 'produce', {
+    kind: 'video', rtpParameters: { codecs: [], encodings: [] }, appData: { source: 'screen' },
+  });
+  check(screenDenied && screenDenied.ok === false, 'viewer cannot publish a screen, only the host can');
+  const clientLib = await fetch(`${base}/mediasoup-client/index.js`);
+  check(clientLib.status === 200, 'mediasoup-client library served to browsers');
+  s1.ws.close();
+  await sleep(200);
 
   // ---- PIN ----
   await fetch(`${base}/api/host/settings`, { method: 'POST', body: JSON.stringify({ pin: '4321' }) });

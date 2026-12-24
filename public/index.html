@@ -6,6 +6,7 @@
   <title>Hotspot Hangout Viewer</title>
   <link rel="stylesheet" href="/style.css" />
   <link rel="icon" href="data:," />
+  <script type="importmap">{ "imports": { "debug": "/debug-shim.js" } }</script>
 </head>
 <body>
   <section id="join" class="viewer-join panel">
@@ -27,6 +28,11 @@
         <button id="handBtn">Raise hand</button>
         <button id="talkBtn" style="display: none">Talk</button>
         <button id="soundBtn" style="display: none">Sound: on</button>
+        <select id="quality" style="display: none" title="Picture quality (SFU layer)">
+          <option value="2">High 1080p</option>
+          <option value="1" selected>Medium 720p</option>
+          <option value="0">Low 360p</option>
+        </select>
         <button id="netBtn">Network</button>
         <button id="fsBtn">Fullscreen</button>
       </span>

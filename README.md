@@ -8,7 +8,7 @@ It isn't one-way. Viewers can **type questions**, **raise a hand** and, if the p
 
 **Highlights**
 
-- **Smooth video, even movies.** The first few viewers get the screen straight from the presenter's browser over **WebRTC** (real video compression over UDP). Everyone else gets it through the server's relay. Viewers fall back automatically if WebRTC can't connect.
+- **Smooth video, even movies, and it scales.** The presenter publishes the screen **once** to a free local **SFU** (mediasoup, running on the same laptop), which forwards a 360p, 720p or 1080p layer to each viewer. Adding viewers no longer makes the laptop encode and upload a separate copy for each person, which is what used to make quality collapse as the room grew. Direct WebRTC and the server relay remain as automatic fallbacks.
 - **Fully offline.** No internet, no STUN servers, no cloud. Just a laptop and Wi-Fi.
 - **Questions, raised hands and talking back**, controlled by the presenter and enforced by the server.
 - **A live Network Inspector** for teaching: RTT, jitter, throughput, TCP backlog, NAT detection, and WebRTC's own UDP stats.
@@ -89,6 +89,7 @@ npm start -- --pin 4821             # viewers must enter this PIN
 npm start -- --title "Net Lab 3"    # title shown to viewers
 npm start -- --no-udp               # turn off discovery and echo
 npm start -- --max-rtc 6            # how many viewers get direct WebRTC video (default 6, 0 = off)
+npm start -- --no-sfu               # turn the SFU off (direct WebRTC + relay only)
 npm start -- --https-port 8443      # port for the secure link viewers use to talk (default 8443)
 npm start -- --no-https             # no secure link: viewers can type questions but not talk
 npm start -- --online               # ALSO share a free public link so people anywhere can join (see below)
@@ -219,7 +220,15 @@ Key ideas:
 
 Not every browser can play the same kind of stream, and some setups are bigger than others, so there are three ways to deliver the picture. Each viewer starts with the best one it supports and falls back automatically.
 
-### WebRTC mode (default)
+### SFU mode (default for local viewers)
+
+The host browser publishes the screen **once** to mediasoup, a free open-source SFU (Selective Forwarding Unit) running on the presenter's laptop. The publish carries three simulcast layers (360p, 720p, 1080p), and mediasoup forwards the layer each viewer asks for, without re-encoding. A weak phone can take 360p while a laptop takes 1080p, from the same single publish. Viewers pick High, Medium or Low in the player; Medium is the default so a full room does not flood the Wi-Fi.
+
+This fixes the old scaling problem: peer-to-peer WebRTC made the laptop encode and upload a separate copy for every viewer, so quality dropped as users increased. With the SFU, adding viewers costs the SFU and the Wi-Fi, not extra host encodes. Viewer mics also travel through the SFU to the host, and the server still decides who may talk: a viewer mic publish is refused unless the host allows it, and taking the mic away closes it at the SFU.
+
+SFU media goes straight to the presenter's LAN address (UDP/TCP 40000-40100 by default), so it is for local viewers. Online tunnel viewers, and laptops where mediasoup cannot start, fall back automatically to direct WebRTC, then to the relay modes. Turn it off with `--no-sfu`.
+
+### WebRTC mode (direct fallback)
 
 This is the mode that fixed choppy movies. The relay modes below send either self-made WebM chunks over TCP or separate JPEG pictures, and both struggle when everything on screen moves. WebRTC is the technology video calls use: the browser's built-in real-time encoder compresses the screen as **real video** (VP8 or H.264, sending one full picture and then mostly the changes), and sends it **straight to the viewer's browser over UDP**.
 
@@ -244,7 +253,7 @@ sequenceDiagram
 - **UDP, not TCP:** a lost video packet is **skipped, never resent**, and the encoder lowers quality on a weak link instead of freezing. This is the "newest data wins" idea from frames mode, done properly.
 - **Content setting:** the host chooses **Real-time video** (for example movies, YouTube or live demos) or **Slides / text** (for example presentations, documents or code). This sets the screen track's `contentHint` and the sender's `degradationPreference`. A shared screen defaults to "detail", which keeps text sharp by dropping frames, and that's why movies used to look choppy. **Real-time video** keeps the frame rate and lets the picture get a little softer instead.
 - **The cost:** WebRTC is peer to peer, so the laptop encodes one separate copy for **every** WebRTC viewer. That's why only the first `--max-rtc` viewers (6 by default) get it. Anyone after that is told `rtc_full` and joins a relay mode, where the laptop encodes once for everybody. If WebRTC can't connect within 10 seconds (for example UDP is blocked), the viewer falls back by itself.
-- **Next step for a full class:** an **SFU** (Selective Forwarding Unit) such as LiveKit would let the laptop encode once and have the SFU copy the WebRTC stream to every student. That's the planned upgrade.
+- **Scaling past a few viewers:** direct WebRTC does not scale, which is why SFU mode above is now the default for local viewers. Direct mode remains for online viewers and as a fallback.
 
 ### Relay modes
 
@@ -278,7 +287,7 @@ flowchart TD
 
 That last row matters for networking. Video chunks are **dependent** data, so they need reliable, in-order delivery. JPEG frames are **independent**, so dropping one is fine because the next replaces it. This is the same reason real-time media often uses UDP while file downloads use TCP.
 
-Force a mode by opening the viewer URL with `?mode=rtc`, `?mode=video` or `?mode=frames`.
+Force a mode by opening the viewer URL with `?mode=sfu`, `?mode=rtc`, `?mode=video` or `?mode=frames`.
 
 ### Sound
 
@@ -604,7 +613,7 @@ sudo ufw allow 41234:41235/udp
 | Query parameter | Values |
 | :--- | :--- |
 | `role` | `host` (localhost only) or `viewer` |
-| `mode` | `rtc`, `video` or `frames` (viewers) |
+| `mode` | `sfu`, `rtc`, `video` or `frames` (viewers) |
 | `name` | Display name, up to 24 characters |
 | `pin` | Required if the host set a PIN |
 

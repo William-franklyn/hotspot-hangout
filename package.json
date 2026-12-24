@@ -1,7 +1,7 @@
 {
   "name": "hotspot-hangout",
-  "version": "0.1.0",
-  "description": "Offline LAN screen broadcaster built to demonstrate core networking concepts: TCP vs UDP, subnets, broadcast discovery, NAT, RTT and backpressure.",
+  "version": "0.2.0",
+  "description": "Offline LAN screen broadcaster with a free local SFU: the host publishes once and mediasoup forwards 360p/720p/1080p layers to every viewer. Demonstrates TCP vs UDP, subnets, broadcast discovery, NAT, RTT and backpressure.",
   "type": "module",
   "main": "desktop/main.cjs",
   "scripts": {
@@ -19,6 +19,8 @@
     "node": ">=18"
   },
   "dependencies": {
+    "mediasoup": "^3.40.0",
+    "mediasoup-client": "^3.29.0",
     "qrcode": "^1.5.4",
     "selfsigned": "^2.4.1",
     "ws": "^8.18.0"
@@ -35,7 +37,8 @@
       "desktop/",
       "server/",
       "public/",
-      "package.json"
+      "package.json",
+      "node_modules/**"
     ],
     "win": {
       "target": "nsis"

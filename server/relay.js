@@ -13,6 +13,7 @@
 import crypto from 'node:crypto';
 import { WebSocketServer, WebSocket } from 'ws';
 import { sameSubnet } from './net-utils.js';
+import { SfuHub } from './sfu.js';
 
 const MSG_VIDEO = 0x01; // WebM chunk from MediaRecorder (depends on previous chunks)
 const MSG_FRAME = 0x02; // standalone JPEG image (independent of other frames)
@@ -26,7 +27,7 @@ const VIDEO_BACKLOG_LIMIT = 1.5 * 1024 * 1024; // bytes waiting in a viewer's TC
 const FRAME_BACKLOG_LIMIT = 300 * 1024;
 const VIDEO_CACHE_LIMIT = 4 * 1024 * 1024; // keep chunks so late joiners can catch up
 const PING_EVERY_MS = 1000;
-const MODES = ['rtc', 'video', 'frames'];
+const MODES = ['sfu', 'rtc', 'video', 'frames'];
 const TALK_MODES = ['off', 'hand', 'all']; // who may use their mic: nobody, approved hands, everyone
 const QUESTION_MAX_CHARS = 300;
 const QUESTION_GAP_MS = 2000; // one question per viewer every 2 s, so nobody can flood the host
@@ -59,7 +60,7 @@ export function clientIp(req) {
 }
 
 export class RelayHub {
-  constructor(httpServer, { getPin, getIface, maxRtc = 6 }) {
+  constructor(httpServer, { getPin, getIface, maxRtc = 6, sfu = true }) {
     this.getPin = getPin;
     this.getIface = getIface;
     // WebRTC is peer-to-peer, so the host laptop encodes one separate copy of
@@ -86,6 +87,16 @@ export class RelayHub {
     this.live = false;
     this.restartTimer = null;
 
+    // The SFU: host publishes once, mediasoup forwards to every sfu viewer.
+    // If mediasoup cannot start on this laptop, sfu viewers fall back to rtc.
+    this.sfu = sfu ? new SfuHub({
+      getIface,
+      onProducer: (info) => this.broadcastSfuProducer(info),
+      onProducerClosed: (producerId) => {
+        this.sendJson(this.host, { type: 'sfu_producer_closed', producerId });
+        for (const v of this.viewers.values()) this.sendJson(v.ws, { type: 'sfu_producer_closed', producerId });
+      },
+    }) : null;
     this.attach(httpServer);
     this.pingTimer = setInterval(() => this.tick(), PING_EVERY_MS);
   }
@@ -126,6 +137,7 @@ export class RelayHub {
     console.log('[relay] host connected');
     this.sendDemand(this.countMode('video') > 0);
     this.sendJson(ws, { type: 'talk_mode', mode: this.talkMode });
+    if (this.sfu) this.sendJson(ws, { type: 'sfu_producers', producers: this.sfu.producerList() });
 
     ws.on('message', (data, isBinary) => {
       if (isBinary) {
@@ -179,6 +191,8 @@ export class RelayHub {
         // WebRTC signaling, host -> one viewer. We only pass it along.
         const v = this.viewers.get(msg.to);
         if (v && v.mode === 'rtc') this.sendJson(v.ws, { type: 'signal', data: msg.data });
+      } else if (msg.type === 'sfu_request') {
+        this.onSfuRequest('host', { role: 'host', name: 'Host', canTalk: () => true }, ws, msg);
       }
     });
 
@@ -186,6 +200,7 @@ export class RelayHub {
       if (this.host === ws) {
         this.host = null;
         console.log('[relay] host disconnected');
+        this.sfu?.closePeer('host');
         this.stopStream();
       }
     });
@@ -203,14 +218,17 @@ export class RelayHub {
   // viewer's page, so a modified page can't give itself permission. (The host
   // browser also ignores audio from anyone the server hasn't allowed.)
   canTalk(v) {
-    if (v.mode !== 'rtc') return false; // the mic travels over the WebRTC connection
+    if (v.mode !== 'rtc' && v.mode !== 'sfu') return false; // the mic travels over WebRTC (direct or via the SFU)
     return this.talkMode === 'all' || (this.talkMode === 'hand' && v.approved);
   }
 
   // Tell one viewer what they're allowed to do.
   sendTalk(v) {
     const allowed = this.canTalk(v);
-    if (!allowed) v.talking = false;
+    if (!allowed) {
+      v.talking = false;
+      this.sfu?.closeViewerMics(v.id);
+    }
     this.sendJson(v.ws, { type: 'talk', allowed, mode: this.talkMode, hand: v.hand });
   }
 
@@ -313,6 +331,8 @@ export class RelayHub {
       video: this.countMode('video'),
       frames: this.countMode('frames'),
       rtc: this.countMode('rtc'),
+      sfu: this.countMode('sfu'),
+      sfuReady: Boolean(this.sfu?.ready),
       // The host opens one RTCPeerConnection per id in this list (and closes
       // any it has for ids that are gone), each one to a viewer it reaches by IP.
       rtcPeers: [...this.viewers.values()].filter((v) => v.mode === 'rtc').map((v) => ({ id: v.id, ip: v.ip })),
@@ -383,6 +403,9 @@ export class RelayHub {
       if (this.lastFrame) this.sendTagged(v, MSG_FRAME, this.lastFrame);
     }
     if (!this.live) this.sendJson(ws, { type: 'stopped' });
+    if (v.mode === 'sfu' && this.sfu) {
+      this.sendJson(ws, { type: 'sfu_producers', producers: this.sfu.producerList() });
+    }
     this.sendTalk(v);
     this.sendDemand(false);
 
@@ -406,11 +429,14 @@ export class RelayHub {
       // sees it, which helps the host when the browser hides its local address.
       else if (msg.type === 'signal' && v.mode === 'rtc') {
         this.sendJson(this.host, { type: 'signal', from: id, ip: v.ip, data: msg.data });
+      } else if (msg.type === 'sfu_request' && v.mode === 'sfu') {
+        this.onSfuRequest(id, { role: 'viewer', name: v.name, canTalk: () => this.canTalk(v) }, ws, msg);
       }
     });
     const bye = () => {
       if (!this.viewers.has(id)) return;
       this.viewers.delete(id);
+      this.sfu?.closePeer(id);
       console.log(`[relay] viewer ${v.name} left, total ${this.viewers.size}`);
       this.sendDemand(false);
     };
@@ -493,9 +519,32 @@ export class RelayHub {
       // device (for example a student re-sharing the hotspot from their phone).
       sharedIp: perIp.get(v.ip),
       hand: v.hand,
+      sfu: v.mode === 'sfu' ? this.sfu?.statsFor(v.id) : null,
       canTalk: this.canTalk(v),
       talking: v.talking,
     }));
+  }
+
+  // SFU signaling rides the same WebSocket as everything else. The media
+  // itself goes browser -> mediasoup -> browser over UDP/TCP, never TCP here.
+  async onSfuRequest(peerKey, ctx, ws, msg) {
+    try {
+      if (!this.sfu) throw new Error('SFU is off (--no-sfu)');
+      const data = await this.sfu.handle(peerKey, ctx, msg.method, msg.data || {});
+      this.sendJson(ws, { type: 'sfu_response', reqId: msg.reqId, ok: true, data });
+    } catch (e) {
+      this.sendJson(ws, { type: 'sfu_response', reqId: msg.reqId, ok: false, error: String(e?.message || e) });
+    }
+  }
+
+  broadcastSfuProducer(info) {
+    if (info.peerKey !== 'host') this.sendJson(this.host, { type: 'sfu_new_producer', producer: info });
+    for (const v of this.viewers.values()) {
+      if (v.mode === 'sfu' && v.id !== info.peerKey) {
+        this.sendJson(v.ws, { type: 'sfu_new_producer', producer: info });
+      }
+    }
+    this.sendDemand(false);
   }
 
   kick(id) {
@@ -506,6 +555,7 @@ export class RelayHub {
   }
 
   close() {
+    this.sfu?.close();
     clearInterval(this.pingTimer);
     for (const v of this.viewers.values()) v.ws.terminate();
     this.host?.terminate();

@@ -1,5 +1,8 @@
 // viewer.js: runs on students' phones/laptops at http://HOST_IP:PORT/
-// Three playback modes, best first:
+// Playback modes, best first:
+//   sfu    -> the host publishes once to mediasoup on their laptop and it
+//             forwards a 360p/720p/1080p layer to each viewer. This is what
+//             keeps quality up as the room grows.
 //   rtc    -> WebRTC: real video (H.264/VP8) straight from the host's browser over
 //             RTP/UDP. Smooth, low delay, and it adapts to weak Wi-Fi. The WebSocket
 //             only carries the setup messages (signaling) and the pings.
@@ -7,6 +10,8 @@
 //   frames -> independent JPEG images (works everywhere, e.g. iPhone Safari); sound arrives
 //             separately as raw PCM and is played with the Web Audio API
 // In frames mode each binary message starts with a 1-byte tag: 0x02 = JPEG, 0x03 = audio.
+
+import { SfuClient } from '/sfu-client.js';
 
 const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
@@ -19,12 +24,13 @@ const canUseVideo = 'MediaSource' in window && MediaSource.isTypeSupported(VIDEO
 const canUseRtc = 'RTCPeerConnection' in window;
 // If WebRTC can't connect (or the host is full), we drop to this relay mode.
 const fallbackMode = canUseVideo ? 'video' : 'frames';
-let mode = params.get('mode') || (canUseRtc ? 'rtc' : fallbackMode);
+let mode = params.get('mode') || (canUseRtc ? 'sfu' : fallbackMode);
 
-const MODE_LABELS = { rtc: 'WebRTC (direct, UDP)', video: 'video (MediaSource)', frames: 'frames (JPEG)' };
+const MODE_LABELS = { sfu: 'SFU (shared stream, UDP)', rtc: 'WebRTC (direct, UDP)', video: 'video (MediaSource)', frames: 'frames (JPEG)' };
 const usesVideoEl = () => mode !== 'frames'; // rtc and video both play in the <video> element
 function showMode() {
   $('modeLabel').textContent = MODE_LABELS[mode];
+  $('quality').style.display = mode === 'sfu' ? '' : 'none';
   $('video').style.display = usesVideoEl() ? 'block' : 'none';
   $('frame').style.display = usesVideoEl() ? 'none' : 'block';
 }
@@ -32,6 +38,45 @@ $('modeLabel').textContent = MODE_LABELS[mode];
 
 let ws = null;
 let info = null;
+const sfu = new SfuClient((obj) => {
+  if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
+});
+sfu.want = (info2) => info2.source === 'screen';
+let sfuScreenProducerId = null;
+let sfuMicProducerId = null;
+let sfuWatchdog = null;
+sfu.onConsumer = (info2, consumer) => {
+  if (info2.source !== 'screen') return;
+  if (consumer.kind === 'video') {
+    sfuScreenProducerId = info2.id;
+    clearTimeout(sfuWatchdog);
+    const video = $('video');
+    const tracks = video.srcObject ? video.srcObject.getAudioTracks() : [];
+    video.srcObject = new MediaStream([consumer.track, ...tracks]);
+    video.muted = !soundWanted;
+    video.play().catch(() => {
+      video.muted = true;
+      video.play().catch(() => setHud('Tap the screen to start playback'));
+      updateSoundButton();
+    });
+    setHud('Live (SFU)');
+    sfu.setLayer(info2.id, Number($('quality').value)).catch(() => {});
+  } else {
+    streamHasAudio = true;
+    const video = $('video');
+    const tracks = video.srcObject ? video.srcObject.getVideoTracks() : [];
+    video.srcObject = new MediaStream([...tracks, consumer.track]);
+    video.play().catch(() => {});
+    updateSoundButton();
+  }
+};
+sfu.onProducerClosed = (producerId, info2) => {
+  if (info2?.source === 'screen' && info2.kind === 'video') {
+    sfuScreenProducerId = null;
+    $('video').srcObject = null;
+    setHud('Host is not sharing right now');
+  }
+};
 let net = { rtt: null, jitter: null, bytes: 0, kbps: 0, myIp: '?', myPort: '?' };
 let whoami = null;
 
@@ -43,6 +88,12 @@ async function loadInfo() {
     $('status').textContent = info.live ? `Live now, ${info.viewers} watching` : 'Waiting for the host to start sharing';
     $('pinWrap').style.display = info.pinRequired ? 'block' : 'none';
     RTC_CONFIG.iceServers = info.iceServers || []; // STUN servers in online mode
+    // SFU media goes to the presenter's LAN address, so online viewers and
+    // laptops where mediasoup could not start use direct WebRTC instead.
+    if (mode === 'sfu' && !info.sfuAvailable && !params.get('mode')) {
+      mode = canUseRtc ? 'rtc' : fallbackMode;
+      $('modeLabel').textContent = MODE_LABELS[mode];
+    }
   } catch {
     $('status').textContent = 'Cannot reach the server. Are you on the same Wi-Fi/hotspot?';
   }
@@ -73,7 +124,7 @@ function connect() {
 
   ws.onmessage = (e) => {
     if (typeof e.data !== 'string') {
-      if (mode === 'rtc') return; // rtc media never comes over the WebSocket
+      if (mode === 'rtc' || mode === 'sfu') return; // media never comes over the WebSocket
       net.bytes += e.data.byteLength;
       if (mode === 'video') return appendVideo(e.data);
       // Frames mode: read the 1-byte tag, then the payload.
@@ -84,6 +135,13 @@ function connect() {
       return;
     }
     const msg = JSON.parse(e.data);
+    if (msg.type.startsWith('sfu_')) {
+      sfu.handleMessage(msg).catch((err) => {
+        console.warn('SFU error', err);
+        if (mode === 'sfu') fallBack('SFU could not connect');
+      });
+      return;
+    }
     if (msg.type === 'hello') {
       net.myIp = msg.ip;
       net.myPort = msg.port;
@@ -116,6 +174,7 @@ function connect() {
   };
 
   const thisWs = ws;
+  if (mode === 'sfu') startSfu();
   ws.onclose = (e) => {
     if (thisWs !== ws) return; // an old socket we replaced on purpose (mode switch)
     if (e.code === 4000) return setHud('You were removed by the host');
@@ -315,12 +374,38 @@ function closePeer() {
   $('video').srcObject = null;
 }
 
-// Give up on WebRTC and reconnect over the WebSocket relay instead.
+async function startSfu() {
+  setHud('Connecting (SFU)...');
+  clearTimeout(sfuWatchdog);
+  // If no screen arrives (host not sharing is fine, but a dead SFU path is
+  // not), drop to direct WebRTC instead of a black screen. The watchdog is
+  // cleared when the screen consumer arrives; if the host simply has not
+  // started, the SFU setup below still succeeds and we re-arm a longer wait.
+  try {
+    await sfu.ensureDevice();
+    await sfu.ensureRecvTransport();
+    await sfu.consumeKnown((info2) => info2.source === 'screen');
+    if (!sfuScreenProducerId) setHud('Waiting for the host to share (SFU)');
+  } catch (err) {
+    console.warn('SFU setup failed', err);
+    fallBack('SFU could not connect');
+  }
+}
+
+$('quality').onchange = () => {
+  if (sfuScreenProducerId) sfu.setLayer(sfuScreenProducerId, Number($('quality').value)).catch(() => {});
+};
+
+// Give up on this mode and reconnect in the next best one:
+// sfu -> rtc (direct) -> video/frames (WebSocket relay).
 function fallBack(reason) {
-  if (mode !== 'rtc') return;
-  console.warn('Falling back to relay:', reason);
+  if (mode !== 'rtc' && mode !== 'sfu') return;
+  console.warn('Falling back:', reason);
   closePeer();
-  mode = fallbackMode;
+  stopSfuMic();
+  sfu.close();
+  sfuScreenProducerId = null;
+  mode = mode === 'sfu' && canUseRtc ? 'rtc' : fallbackMode;
   showMode();
   if (mode === 'frames') ensureAudio();
   setHud(`${reason}, switching to ${mode} mode...`);
@@ -401,12 +486,18 @@ $('talkBtn').onclick = async (e) => {
     }
     return;
   }
-  if (!pc || pc.connectionState !== 'connected') return alert('Talking needs the WebRTC connection. Wait until the video says "Live (WebRTC)".');
+  if (mode === 'rtc' && (!pc || pc.connectionState !== 'connected')) return alert('Talking needs the WebRTC connection. Wait until the video says "Live (WebRTC)".');
   try {
     const mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
     micTrack = mic.getAudioTracks()[0];
-    attachMic();
-    setHud('Live (WebRTC), your mic is on');
+    if (mode === 'sfu') {
+      const producer = await sfu.publish(micTrack, 'mic');
+      sfuMicProducerId = producer.id;
+      if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'talking', on: true }));
+    } else {
+      attachMic();
+    }
+    setHud(mode === 'sfu' ? 'Live (SFU), your mic is on' : 'Live (WebRTC), your mic is on');
   } catch (err) {
     alert('Could not use the microphone: ' + err.message);
   }
@@ -423,8 +514,14 @@ function attachMic() {
   if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'talking', on: true }));
 }
 
+function stopSfuMic() {
+  if (sfuMicProducerId) sfu.unpublish(sfuMicProducerId);
+  sfuMicProducerId = null;
+}
+
 function stopTalking(keepQuiet = false) {
   if (!micTrack) return;
+  stopSfuMic();
   audioSender()?.replaceTrack(null).catch(() => {});
   micTrack.stop();
   micTrack = null;
@@ -434,8 +531,18 @@ function stopTalking(keepQuiet = false) {
 
 // WebRTC's own counters for the Network panel.
 async function readRtcStats() {
+  if (mode === 'sfu') {
+    const entry = sfuScreenProducerId ? sfu.consumers.get(sfuScreenProducerId) : null;
+    if (!entry) return null;
+    const report = await entry.consumer.getStats();
+    return statsFromReport(report);
+  }
   if (!pc) return null;
   const report = await pc.getStats();
+  return statsFromReport(report);
+}
+
+function statsFromReport(report) {
   const out = { kbps: 0, fps: null, size: null, lost: 0, jitter: null, codec: '', rtt: null, path: '' };
   let bytes = 0;
   let pairId = null;
@@ -556,7 +663,7 @@ async function loadWhoami() {
 setInterval(async () => {
   net.kbps = Math.round((net.bytes * 8) / 1000);
   net.bytes = 0;
-  const rtc = mode === 'rtc' ? await readRtcStats().catch(() => null) : null;
+  const rtc = mode === 'rtc' || mode === 'sfu' ? await readRtcStats().catch(() => null) : null;
   if ($('netpanel').style.display !== 'block') return;
   const rows = [
     ['Server sees you as', `${net.myIp}:${net.myPort}`],
@@ -565,14 +672,14 @@ setInterval(async () => {
     ['Same subnet?', whoami ? (whoami.sameSubnet ? 'yes (direct)' : 'no (routed or NAT)') : '?'],
     ['Round-trip time', net.rtt == null ? 'measuring...' : `${net.rtt} ms`],
     ['Jitter', net.jitter == null ? '-' : `${net.jitter} ms`],
-    ['Download', `${mode === 'rtc' ? rtc?.kbps ?? 0 : net.kbps} kbps`],
-    ['Transport', mode === 'rtc' ? 'Video: RTP over UDP (WebRTC). Signaling + pings: WebSocket over TCP' : 'WebSocket over TCP'],
+    ['Download', `${mode === 'rtc' || mode === 'sfu' ? rtc?.kbps ?? 0 : net.kbps} kbps`],
+    ['Transport', mode === 'sfu' ? 'Video: RTP over UDP via the SFU on the presenter laptop. Signaling + pings: WebSocket over TCP' : mode === 'rtc' ? 'Video: RTP over UDP (WebRTC). Signaling + pings: WebSocket over TCP' : 'WebSocket over TCP'],
     ['Mode', MODE_LABELS[mode]],
     ['Audio', !thisModeHasAudio() ? 'host sends none' : isMuted() ? 'available, muted' : usesVideoEl() ? 'Opus, playing' : `PCM ${audioRate} Hz, playing`],
   ];
-  if (mode === 'rtc') {
+  if (mode === 'rtc' || mode === 'sfu') {
     rows.push(
-      ['WebRTC state', pc ? pc.connectionState : 'waiting for the host'],
+      ['WebRTC state', mode === 'sfu' ? (sfuScreenProducerId ? 'connected (SFU)' : 'waiting for the host') : pc ? pc.connectionState : 'waiting for the host'],
       ['Media path', rtc?.path || '-'],
       ['UDP round trip', rtc?.rtt == null ? '-' : `${rtc.rtt} ms`],
       ['Codec', rtc?.codec || '-'],

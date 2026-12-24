@@ -13,6 +13,7 @@ import { isHostRequest, clientIp } from './relay.js';
 import { listInterfaces, sameSubnet } from './net-utils.js';
 
 const PUBLIC_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
+const CLIENT_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'node_modules', 'mediasoup-client', 'lib');
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -86,6 +87,9 @@ export function createHttpServer(state, tls = null) {
         securePort: state.httpsPort || null,
         // STUN servers for WebRTC (online mode only; offline this is empty).
         iceServers: state.iceServers,
+        // SFU media goes straight to this laptop's LAN address, so it only
+        // works for local viewers. Online (tunnel) viewers use rtc/video.
+        sfuAvailable: Boolean(state.relay.sfu?.ready) && !state.online,
       });
     }
 
@@ -118,6 +122,7 @@ export function createHttpServer(state, tls = null) {
           publicUrl: state.publicUrl || null,
           online: state.online,
           iceServers: state.iceServers,
+          sfu: state.relay.sfu ? state.relay.sfu.summary() : null,
           title: state.title,
           pin: state.pin,
           port: state.port,
@@ -144,6 +149,18 @@ export function createHttpServer(state, tls = null) {
         const body = await readBody(req);
         return sendJson(res, 200, { ok: state.relay.kick(String(body.id || '')) });
       }
+    }
+
+    // mediasoup-client browser library (ES modules), served from node_modules.
+    if (req.method === 'GET' && p.startsWith('/mediasoup-client/')) {
+      const rel = p.slice('/mediasoup-client/'.length);
+      const full = path.join(CLIENT_DIR, rel);
+      if (!full.startsWith(CLIENT_DIR) || !full.endsWith('.js')) return sendJson(res, 403, { error: 'Forbidden' });
+      return fs.readFile(full, (err, data) => {
+        if (err) return sendJson(res, 404, { error: 'Not found' });
+        res.writeHead(200, { 'Content-Type': MIME['.js'] });
+        res.end(data);
+      });
     }
 
     // ---------- static files ----------

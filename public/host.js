@@ -5,6 +5,14 @@
 //   WebRTC             -> "rtc" viewers: video + sound go browser to browser over
 //                         RTP/UDP, and only the setup messages (signaling) use the WebSocket
 // Encoding only happens when at least one viewer of that kind is connected.
+//
+// "sfu" viewers are the new default: the host publishes ONCE to mediasoup
+// (the SFU on this laptop, see server/sfu.js) with 360p/720p/1080p simulcast
+// layers, and mediasoup forwards the right layer to each viewer. Adding
+// viewers no longer adds host encodes or uploads, which is what used to make
+// quality collapse as the room grew. "rtc" stays as a direct fallback.
+
+import { SfuClient } from '/sfu-client.js';
 
 const $ = (id) => document.getElementById(id);
 const MSG_VIDEO = 0x01;
@@ -17,13 +25,36 @@ let recorder = null;
 let recorderGen = 0; // increments every restart so stale chunks are ignored
 let sendChain = Promise.resolve(); // keeps chunks in order
 let frameTimer = null;
-let demand = { video: 0, frames: 0, rtc: 0, rtcPeers: [] };
+let demand = { video: 0, frames: 0, rtc: 0, sfu: 0, sfuReady: false, rtcPeers: [] };
 let bytesSent = 0;
 
 // One RTCPeerConnection per rtc viewer: id -> { pc, ip, stats, last, audio }
 const peers = new Map();
 // Latest Network Inspector row per viewer id, from the server's stats.
 let viewerRows = new Map();
+
+// SFU publish state: one publish for every sfu viewer.
+const sfu = new SfuClient((obj) => {
+  if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
+});
+sfu.want = (info) => info.source === 'mic';
+let sfuVideoProducerId = null;
+let sfuAudioProducerId = null;
+let sfuPublishing = false;
+const sfuMicAudio = new Map(); // producerId -> <audio> for a viewer's mic
+sfu.onConsumer = (info, consumer) => {
+  if (info.source !== 'mic') return;
+  const el = new Audio();
+  el.autoplay = true;
+  el.srcObject = new MediaStream([consumer.track]);
+  el.muted = !viewerRows.get(info.peerKey)?.canTalk;
+  sfuMicAudio.set(info.id, el);
+  el.play().catch(() => {});
+};
+sfu.onProducerClosed = (producerId) => {
+  const el = sfuMicAudio.get(producerId);
+  if (el) { el.srcObject = null; sfuMicAudio.delete(producerId); }
+};
 
 // ---------------- WebSocket to our own server ----------------
 function connect() {
@@ -32,8 +63,9 @@ function connect() {
   ws.onopen = () => {
     if (stream) ws.send(JSON.stringify({ type: 'live' }));
   };
-  ws.onmessage = (e) => {
+  ws.onmessage = async (e) => {
     const msg = JSON.parse(e.data);
+    if (await sfu.handleMessage(msg).catch(() => false)) return;
     if (msg.type === 'demand') onDemand(msg);
     if (msg.type === 'stats') renderViewers(msg.viewers);
     if (msg.type === 'signal') onSignal(msg);
@@ -106,7 +138,7 @@ function buildRecordStream() {
   if (stream.getAudioTracks().length) labels.push('screen audio');
   if (micStream?.getAudioTracks().length) labels.push('microphone');
   $('audioInfo').textContent = labels.length
-    ? `Sending sound: ${labels.join(' + ')}. Opus to WebRTC and video viewers, raw PCM to frames viewers.`
+    ? `Sending sound: ${labels.join(' + ')}. Opus to SFU, WebRTC and video viewers, raw PCM to frames viewers.`
     : 'No sound is being sent. If you wanted screen audio, stop and share again, and turn on "Share audio" in the picker.';
   if (!sources.length) return new MediaStream([videoTrack]);
 
@@ -118,6 +150,7 @@ function buildRecordStream() {
 
 function stopShare() {
   closeAllPeers();
+  stopSfuPublish();
   stopRecorder();
   stopFrames();
   stopPcm();
@@ -135,9 +168,13 @@ function stopShare() {
 
 // The server tells us how many viewers of each kind exist.
 function onDemand(msg) {
-  demand = { video: msg.video, frames: msg.frames, rtc: msg.rtc || 0, rtcPeers: msg.rtcPeers || [] };
+  demand = {
+    video: msg.video, frames: msg.frames, rtc: msg.rtc || 0,
+    sfu: msg.sfu || 0, sfuReady: Boolean(msg.sfuReady), rtcPeers: msg.rtcPeers || [],
+  };
   if (!stream) return;
   syncPeers();
+  if (demand.sfu > 0 && demand.sfuReady) publishSfu();
   if (demand.video > 0 && (!recorder || msg.restart)) startRecorder();
   if (demand.video === 0) stopRecorder();
   if (demand.frames > 0) {
@@ -147,6 +184,47 @@ function onDemand(msg) {
     stopFrames();
     stopPcm();
   }
+}
+
+// ---------------- SFU path (sfu viewers) ----------------
+// Publish the screen once, with three simulcast layers. The bitrate picker
+// sets the top layer; the lower layers are fractions of it, so crowded
+// Wi-Fi still gets a clean 360p instead of a broken 1080p.
+async function publishSfu() {
+  if (sfuPublishing || sfuVideoProducerId || !recordStream) return;
+  sfuPublishing = true;
+  try {
+    await sfu.ensureDevice();
+    // Hear viewer mics that are already published.
+    await sfu.consumeKnown((info) => info.source === 'mic');
+    const top = Number($('bitrate').value);
+    const videoTrack = recordStream.getVideoTracks()[0];
+    const producer = await sfu.publish(videoTrack, 'screen', [
+      { scaleResolutionDownBy: 4, maxBitrate: Math.min(350000, top), maxFramerate: 15 },
+      { scaleResolutionDownBy: 2, maxBitrate: Math.round(top / 2), maxFramerate: 24 },
+      { scaleResolutionDownBy: 1, maxBitrate: top, maxFramerate: 30 },
+    ]);
+    sfuVideoProducerId = producer.id;
+    const audioTrack = recordStream.getAudioTracks()[0];
+    if (audioTrack) {
+      const audioProducer = await sfu.publish(audioTrack, 'screen');
+      sfuAudioProducerId = audioProducer.id;
+    }
+    console.log('[sfu] published once for', demand.sfu, 'sfu viewer(s)');
+  } catch (err) {
+    console.warn('[sfu] publish failed, sfu viewers will fall back:', err);
+  } finally {
+    sfuPublishing = false;
+  }
+}
+
+async function stopSfuPublish() {
+  const videoId = sfuVideoProducerId;
+  const audioId = sfuAudioProducerId;
+  sfuVideoProducerId = null;
+  sfuAudioProducerId = null;
+  await sfu.unpublish(videoId);
+  await sfu.unpublish(audioId);
 }
 
 // ---------------- WebRTC path (rtc viewers) ----------------
@@ -453,6 +531,10 @@ function renderViewers(list) {
   viewerRows = new Map(list.map((v) => [v.id, v]));
   // Only play the mics of viewers the server currently allows.
   for (const [id, peer] of peers) if (peer.audio) peer.audio.muted = !viewerRows.get(id)?.canTalk;
+  for (const [producerId, el] of sfuMicAudio) {
+    const info = sfu.known.get(producerId);
+    el.muted = !viewerRows.get(info?.peerKey)?.canTalk;
+  }
   renderHands(list);
   const tbody = $('viewers');
   if (!list.length) {
@@ -467,13 +549,15 @@ function renderViewers(list) {
       // rtc viewers: the WebSocket only carries signaling, so throughput and
       // loss come from WebRTC's own counters instead of the relay's.
       const r = v.mode === 'rtc' ? peers.get(v.id)?.stats : null;
-      const mode = v.mode !== 'rtc' ? v.mode
+      const layerName = ['360p', '720p', '1080p'][v.sfu?.layer] || 'starting';
+      const mode = v.mode === 'sfu' ? `sfu <span class="muted">${layerName} layer</span>`
+        : v.mode !== 'rtc' ? v.mode
         : !r ? 'rtc <span class="muted">(waiting)</span>'
         : r.state !== 'connected' ? `rtc <span class="warn">(${r.state})</span>`
         : `rtc <span class="muted">${esc(r.codec)} ${r.width || ''} ${r.fps ?? '-'} fps</span>`;
-      const kbps = v.mode === 'rtc' ? (r ? r.kbps : 0) : v.kbps;
-      const backlog = v.mode === 'rtc' ? `<span class="muted" title="${esc(r?.path || '')}">UDP, n/a</span>` : `${v.bufferedKB} KB`;
-      const dropped = v.mode === 'rtc' ? `${r?.lost ?? 0} pkts` : `${v.dropped}`;
+      const kbps = v.mode === 'rtc' ? (r ? r.kbps : 0) : v.mode === 'sfu' ? sfuKbps : v.kbps;
+      const backlog = v.mode === 'rtc' || v.mode === 'sfu' ? `<span class="muted" title="${esc(r?.path || '')}">UDP, n/a</span>` : `${v.bufferedKB} KB`;
+      const dropped = v.mode === 'rtc' ? `${r?.lost ?? 0} pkts` : v.mode === 'sfu' ? `score ${v.sfu?.score ?? '-'}` : `${v.dropped}`;
       return `<tr>
         <td>${esc(v.name)}${v.lagging ? ' <span class="bad">lagging</span>' : ''}</td>
         <td class="mono">${esc(v.ip)}:${v.port}</td>
@@ -502,7 +586,7 @@ $('viewers').addEventListener('click', (e) => {
 function talkCell(v) {
   const mode = $('talkMode').value;
   const live = v.talking ? '<span class="good">talking</span> ' : '';
-  if (v.mode !== 'rtc') return v.hand ? '<span class="warn">hand up</span> <span class="muted">(needs WebRTC to talk)</span>' : '<span class="muted">-</span>';
+  if (v.mode !== 'rtc' && v.mode !== 'sfu') return v.hand ? '<span class="warn">hand up</span> <span class="muted">(needs WebRTC to talk)</span>' : '<span class="muted">-</span>';
   if (mode === 'off') return v.hand ? '<span class="warn">hand up</span>' : '<span class="muted">off</span>';
   if (mode === 'all') return live || '<span class="muted">may talk</span>';
   if (v.canTalk) return `${live}<button data-deny="${v.id}">Stop</button>`;
@@ -521,7 +605,7 @@ function onTalkClick(e) {
 function renderHands(list) {
   const hands = list.filter((v) => v.hand);
   $('hands').innerHTML = hands.length
-    ? hands.map((v) => `<span class="pill warn">${esc(v.name)}${v.mode === 'rtc' && $('talkMode').value === 'hand' ? ` <button data-allow="${v.id}">Let talk</button>` : ''}</span>`).join(' ')
+    ? hands.map((v) => `<span class="pill warn">${esc(v.name)}${(v.mode === 'rtc' || v.mode === 'sfu') && $('talkMode').value === 'hand' ? ` <button data-allow="${v.id}">Let talk</button>` : ''}</span>`).join(' ')
     : '<span class="muted">No hands raised.</span>';
 }
 $('hands').addEventListener('click', onTalkClick);
@@ -595,9 +679,14 @@ $('saveBtn').onclick = async () => {
 };
 $('shareBtn').onclick = startShare;
 $('stopBtn').onclick = stopShare;
-$('bitrate').onchange = () => {
+$('bitrate').onchange = async () => {
   if (stream && demand.video) startRecorder();
   for (const { pc } of peers.values()) applySenderSettings(pc); // WebRTC changes bitrate live, no restart
+  // SFU layers are set at publish time, so republish at the new top bitrate.
+  if (stream && sfuVideoProducerId) {
+    await stopSfuPublish();
+    publishSfu();
+  }
 };
 $('content').onchange = () => {
   applyContentHint();
@@ -605,13 +694,31 @@ $('content').onchange = () => {
 };
 
 // Upload rate display: relay (WebSocket) plus every direct WebRTC stream
+let sfuKbps = 0;
+let sfuLast = null;
+async function pollSfuStats() {
+  const producer = sfuVideoProducerId ? sfu.producers.get(sfuVideoProducerId) : null;
+  if (!producer) { sfuKbps = 0; sfuLast = null; return; }
+  let bytes = 0;
+  const report = await producer.getStats().catch(() => null);
+  report?.forEach((r) => { if (r.type === 'outbound-rtp') bytes += r.bytesSent || 0; });
+  const now = performance.now();
+  if (sfuLast) sfuKbps = Math.round(((bytes - sfuLast.bytes) * 8) / (now - sfuLast.time));
+  sfuLast = { bytes, time: now };
+}
+
 setInterval(async () => {
   await pollPeerStats();
+  await pollSfuStats();
   let rtcKbps = 0;
   for (const p of peers.values()) rtcKbps += p.stats?.kbps || 0;
   const wsKbps = Math.round((bytesSent * 8) / 1000);
+  const parts = [];
+  if (wsKbps) parts.push(`relay ${wsKbps}`);
+  if (sfuVideoProducerId) parts.push(`SFU ${sfuKbps} once for ${demand.sfu} viewer(s)`);
+  if (peers.size) parts.push(`WebRTC ${rtcKbps} to ${peers.size}`);
   $('sendInfo').textContent = stream
-    ? `upload ${wsKbps + rtcKbps} kbps` + (peers.size ? ` (relay ${wsKbps}, WebRTC ${rtcKbps} to ${peers.size})` : '')
+    ? `upload ${wsKbps + rtcKbps + sfuKbps} kbps` + (parts.length ? ` (${parts.join(', ')})` : '')
     : '';
   bytesSent = 0;
 }, 1000);
